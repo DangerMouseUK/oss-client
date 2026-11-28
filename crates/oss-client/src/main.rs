@@ -5,10 +5,16 @@
 //! its own (see the `oss_client` crate documentation).
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The version alone, before anything else is read or started.
+    if oss_client::asks_for_version(&args) {
+        println!("{}", oss_client::version_line());
+        return;
+    }
     oss_client::init_logging();
     let usage = || oss_client::usage(&oss_client::Supplied::default().mechanisms);
-    match oss_client::options(std::env::args().skip(1)) {
-        Ok(None) => println!("oss-client {}\n\n{}", env!("CARGO_PKG_VERSION"), usage()),
+    match oss_client::options(args.into_iter()) {
+        Ok(None) => println!("{}\n\n{}", oss_client::version_line(), usage()),
         Ok(Some(opts)) => {
             if let Err(e) = oss_client::run(opts) {
                 eprintln!("error: {e}");

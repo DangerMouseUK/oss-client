@@ -60,7 +60,24 @@ Options:
                          zone, kept in <file> (made if missing); a renamed bot
                          keeps its key
   -v, --verbose          Log every bot's events (default: bot 1 only)
-  -h, --help             Show this help";
+  -h, --help             Show this help
+  --version              Show the version and exit";
+
+/// What the command line asks for.
+enum Parsed {
+    /// Run the bots with these options.
+    Run(Box<Options>),
+    /// `-h` / `--help`.
+    Help,
+    /// `--version`.
+    Version,
+}
+
+/// The line `--version` prints: the program's name and version, as the first
+/// line of `--help` also gives them.
+fn version_line() -> String {
+    format!("oss-bot {}", env!("CARGO_PKG_VERSION"))
+}
 
 struct Options {
     server: String,
@@ -82,7 +99,7 @@ struct Options {
 fn parse_args(
     mut args: impl Iterator<Item = String>,
     mechanisms: &MechanismRegistry,
-) -> Result<Option<Options>, String> {
+) -> Result<Parsed, String> {
     let mut o = Options {
         server: String::new(),
         name: "oss-bot".into(),
@@ -102,7 +119,8 @@ fn parse_args(
     while let Some(a) = args.next() {
         let mut value = |n: &str| args.next().ok_or_else(|| format!("{n} needs a value"));
         match a.as_str() {
-            "-h" | "--help" => return Ok(None),
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "--version" => return Ok(Parsed::Version),
             "--server" => o.server = value("--server")?,
             "--name" => o.name = value("--name")?,
             "--password" => o.password = value("--password")?,
@@ -169,7 +187,7 @@ fn parse_args(
     if let Some(why) = name_refusal(&o.name) {
         return Err(format!("--name: {why}"));
     }
-    Ok(Some(o))
+    Ok(Parsed::Run(Box::new(o)))
 }
 
 /// One bot: a session, its socket, and (when flying) a simulation of its ship.
@@ -367,13 +385,13 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let mechanisms = MechanismRegistry::builtin();
     let opts = match parse_args(std::env::args().skip(1), &mechanisms) {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            println!(
-                "oss-bot {}\n\n{}",
-                env!("CARGO_PKG_VERSION"),
-                usage(&mechanisms)
-            );
+        Ok(Parsed::Run(o)) => *o,
+        Ok(Parsed::Help) => {
+            println!("{}\n\n{}", version_line(), usage(&mechanisms));
+            return;
+        }
+        Ok(Parsed::Version) => {
+            println!("{}", version_line());
             return;
         }
         Err(e) => {
@@ -533,10 +551,51 @@ mod tests {
     use oss_session::test_zone::dummy_mechanism;
 
     fn parse(s: &str) -> Result<Option<Options>, String> {
-        parse_args(
+        match parse_args(
             s.split_whitespace().map(String::from),
             &MechanismRegistry::builtin(),
-        )
+        )? {
+            Parsed::Run(o) => Ok(Some(*o)),
+            Parsed::Help | Parsed::Version => Ok(None),
+        }
+    }
+
+    impl Parsed {
+        /// The options to run with, where the line asks to run.
+        fn options(self) -> Options {
+            match self {
+                Parsed::Run(o) => *o,
+                Parsed::Help | Parsed::Version => panic!("the help or the version, not a run"),
+            }
+        }
+    }
+
+    /// What `s` asks for, by name, or `None` for a command-line error.
+    fn asks(s: &str) -> Option<&'static str> {
+        match parse_args(
+            s.split_whitespace().map(String::from),
+            &MechanismRegistry::builtin(),
+        ) {
+            Ok(Parsed::Run(_)) => Some("run"),
+            Ok(Parsed::Help) => Some("help"),
+            Ok(Parsed::Version) => Some("version"),
+            Err(_) => None,
+        }
+    }
+
+    /// `--version` is the version, wherever it comes on the line, as `--help`
+    /// is the help; the help lists it.
+    #[test]
+    fn version_is_its_own_answer() {
+        assert_eq!(asks("--version"), Some("version"));
+        assert_eq!(asks("--server x:1 --version"), Some("version"));
+        assert_eq!(asks("--help"), Some("help"));
+        assert_eq!(asks("--server x:1"), Some("run"));
+        assert_eq!(
+            version_line(),
+            format!("oss-bot {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(usage(&MechanismRegistry::builtin()).contains("\n  --version "));
     }
 
     /// A bot's name is held to the client's 23 characters, numbered names
@@ -589,7 +648,7 @@ mod tests {
             &mechanisms,
         )
         .unwrap()
-        .unwrap();
+        .options();
         let negotiation =
             client_handshake(&mechanisms, &o.security, &context(1, None, None)).unwrap();
         let MechanismInUse::Automatic(progress) = negotiation.mechanism else {
@@ -611,7 +670,7 @@ mod tests {
                 &mechanisms,
             )
             .unwrap()
-            .unwrap();
+            .options();
             let negotiation =
                 client_handshake(&mechanisms, &o.security, &context(1, None, None)).unwrap();
             assert_eq!(

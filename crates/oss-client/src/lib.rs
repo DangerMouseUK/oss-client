@@ -75,7 +75,7 @@ mod game;
 mod gfx;
 
 pub use app::{Mode, Options, run, startup_lines};
-pub use cli::{init_logging, options, options_with, usage};
+pub use cli::{asks_for_version, init_logging, options, options_with, usage, version_line};
 pub use game::input::{Binding, Bindings, PadBindings};
 pub use game::online::{ServerOptions, Supplied};
 pub use game::palette::PaletteKind;

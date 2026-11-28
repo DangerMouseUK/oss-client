@@ -105,7 +105,22 @@ Options:
   --autopilot               Fly and shoot automatically (testing)
   --send <secs>:<line>      Type this line in game <secs> after the arena loads,
                             as if you had typed it (repeatable; testing)
-  -h, --help                Show this help";
+  -h, --help                Show this help
+  --version                 Show the version and exit (given on its own)";
+
+/// The line `--version` prints: the program's name and version, as the first
+/// line of `--help` also gives them.
+pub fn version_line() -> String {
+    format!("oss-client {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether `args` (the command line without the program name) asks for the
+/// version: `--version`, given on its own. The answer comes before
+/// [`options`], so the settings file is not read and nothing starts.
+/// `--version` among other options is refused by [`options`] instead.
+pub fn asks_for_version(args: &[String]) -> bool {
+    matches!(args, [only] if only == "--version")
+}
 
 /// The client's log filter, as the binary in this crate sets it up. A build
 /// outside this repository can call this or set up `env_logger` its own way.
@@ -192,6 +207,7 @@ fn parse_args(
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
+            "--version" => return Err("--version is given on its own".into()),
             "--sandbox" => {
                 sandbox = true;
                 if args.peek().is_some_and(|a| !a.starts_with("--")) {
@@ -653,6 +669,27 @@ mod tests {
             s.split_whitespace().map(String::from),
             &MechanismRegistry::builtin(),
         )
+    }
+
+    /// `--version` on its own is the version; among other options it is
+    /// refused, rather than taken for the help or ignored. The help lists it.
+    #[test]
+    fn version_is_asked_for_on_its_own() {
+        let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(asks_for_version(&args("--version")));
+        assert!(!asks_for_version(&args("")));
+        assert!(!asks_for_version(&args("--help")));
+        assert!(!asks_for_version(&args("--version --sandbox")));
+        assert!(!asks_for_version(&args("--sandbox --version")));
+        assert_eq!(
+            version_line(),
+            format!("oss-client {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            parse("--sandbox --version").err().as_deref(),
+            Some("--version is given on its own")
+        );
+        assert!(usage(&MechanismRegistry::builtin()).contains("\n  --version "));
     }
 
     /// `--name` takes what SubSpace 1.34's name box takes, 23 characters, and
