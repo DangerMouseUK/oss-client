@@ -174,7 +174,7 @@ jobs:
       # summary instead, which is as much provenance as a dev build needs.
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           ref: ${{ inputs.core_ref }}
           path: oss-core
 

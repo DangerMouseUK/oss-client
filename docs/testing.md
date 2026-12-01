@@ -48,7 +48,7 @@ test zone on 127.0.0.1:5000 serving smallmap.lvl
 ```
 
 It is deliberately not a game server: no scoring, no flags, no modules. Use
-[oss-server](https://github.com/DangerMouseUK/oss-server) for anything beyond a smoke test.
+[oss-server](https://github.com/osubspace/oss-server) for anything beyond a smoke test.
 
 ## A local directory server
 
@@ -85,7 +85,7 @@ A scripted run names its password, even an empty one: with no `--password`, the 
 for the one saved for that name and zone, and stops on the start-up screen when there is none.
 
 The screenshots in [the README](../README.md) were taken this way, against the zone that
-ships in [oss-server](https://github.com/DangerMouseUK/oss-server).
+ships in [oss-server](https://github.com/osubspace/oss-server).
 
 **Use `--screenshot`, not Print Screen, for anything you intend to publish.** Print Screen
 prints the full path of the file they just wrote into the chat log, so the *next* frame you

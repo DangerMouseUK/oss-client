@@ -8,7 +8,7 @@ would. Many bots can run in one process.
 It is for people who run or build zones: checking that a zone is up and accepting players,
 watching a new arena from inside, or putting a load of players on a server before real ones
 arrive. It is built on `oss-session`, the same session layer the graphical
-[oss-client](https://github.com/DangerMouseUK/oss-client) uses, so what it proves about a server
+[oss-client](https://github.com/osubspace/oss-client) uses, so what it proves about a server
 applies to the client too.
 
 It draws nothing and plays no sound, so it needs no graphics or sound files.
@@ -49,8 +49,8 @@ oss-bot --server 127.0.0.1:5000 --ship 1 --count 3 --fly --new-user
 
 ## Building it from source
 
-From a checkout of [oss-client](https://github.com/DangerMouseUK/oss-client), with
-[oss-core](https://github.com/DangerMouseUK/oss-core) checked out beside it:
+From a checkout of [oss-client](https://github.com/osubspace/oss-client), with
+[oss-core](https://github.com/osubspace/oss-core) checked out beside it:
 
 ```sh
 cargo build --release -p oss-bot

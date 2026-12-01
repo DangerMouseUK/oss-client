@@ -143,7 +143,7 @@ oss-client --replay visit.ossr
 the LVZ files, into one `.ossr` file. `--replay` plays it back with no server at all,
 spectating and following the player who recorded it. A recording that was cut short still
 plays — the format is described in
-[oss-core's docs/formats/replay.md](https://github.com/DangerMouseUK/oss-core/blob/main/docs/formats/replay.md).
+[oss-core's docs/formats/replay.md](https://github.com/osubspace/oss-core/blob/main/docs/formats/replay.md).
 
 ## The offline sandbox
 

@@ -48,7 +48,7 @@ this client makes that still accepts an unencrypted answer, because it carries o
 information in both directions and refusing would risk the zone browser to buy nothing.
 
 Three schemes have been used over the life of this game — VIE, Continuum's own, and OpenSec.
-[oss-core's docs/protocol/encryption.md](https://github.com/DangerMouseUK/oss-core/blob/main/docs/protocol/encryption.md#the-three-eras)
+[oss-core's docs/protocol/encryption.md](https://github.com/osubspace/oss-core/blob/main/docs/protocol/encryption.md#the-three-eras)
 says what each one is; the two this client implements are below.
 
 - **VIE** is the original SubSpace cipher. It is public, it is what ASSS implements, and it
@@ -56,7 +56,7 @@ says what each one is; the two this client implements are below.
   VIE session as readable by anyone on the path.
 - **OpenSec** is this project's optional modern transport: X25519 key agreement,
   ChaCha20-Poly1305 records, HKDF-SHA256. It is specified in
-  [oss-core's docs/protocol/opensec.md](https://github.com/DangerMouseUK/oss-core/blob/main/docs/protocol/opensec.md),
+  [oss-core's docs/protocol/opensec.md](https://github.com/osubspace/oss-core/blob/main/docs/protocol/opensec.md),
   its test vectors are reproduced by an independent implementation written from the RFCs with
   no shared code, and it is ready for external cryptographic review — which has not happened
   yet. Read that as "designed carefully and checked twice", not "audited".
@@ -120,7 +120,7 @@ What that means in practice:
   implements one, and nothing here knows what one does.
 
 The *shape* of the Continuum handshake (`00 10`–`00 14`) is documented in
-[oss-core's docs/protocol/encryption.md](https://github.com/DangerMouseUK/oss-core/blob/main/docs/protocol/encryption.md),
+[oss-core's docs/protocol/encryption.md](https://github.com/osubspace/oss-core/blob/main/docs/protocol/encryption.md),
 read off the client by running it. **The algorithm is not in these repositories and will not
 be.**
 

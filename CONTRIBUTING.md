@@ -38,9 +38,9 @@ forbidden and will not be refused on principle. Tell us in the pull request that
 that is what you did, and name the source in the file headers.
 
 **A note on the other repository:**
-[oss-core](https://github.com/DangerMouseUK/oss-core) is **MIT throughout**, and
+[oss-core](https://github.com/osubspace/oss-core) is **MIT throughout**, and
 GPL code must not go into it at all. Do not carry this page's answer across —
-read [oss-core's `CONTRIBUTING.md`](https://github.com/DangerMouseUK/oss-core/blob/main/CONTRIBUTING.md).
+read [oss-core's `CONTRIBUTING.md`](https://github.com/osubspace/oss-core/blob/main/CONTRIBUTING.md).
 
 ## The bundled graphics and sounds
 
@@ -100,7 +100,7 @@ on exactly that after the other three passed locally.
 ## Changes that span repositories
 
 Protocol, transport, format and simulation code lives in
-[oss-core](https://github.com/DangerMouseUK/oss-core) and is shared with the
+[oss-core](https://github.com/osubspace/oss-core) and is shared with the
 server. **Do not fork it into this repository**; request the change there, and
 it lands there first because this repository builds against it.
 

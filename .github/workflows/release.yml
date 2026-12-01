@@ -154,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-client
+          repository: osubspace/oss-client
           ref: ${{ inputs.tag || github.ref_name }}
           path: oss-client
 
@@ -190,11 +190,11 @@ jobs:
           tag="${{ inputs.tag || github.ref_name }}"
           ref="${{ inputs.core_ref }}"
           if [ -z "$ref" ]; then
-            if git ls-remote --exit-code --tags https://github.com/DangerMouseUK/oss-core "refs/tags/${tag}" >/dev/null 2>&1; then
+            if git ls-remote --exit-code --tags https://github.com/osubspace/oss-core "refs/tags/${tag}" >/dev/null 2>&1; then
               ref="$tag"
               echo "oss-core has ${tag}; building against it."
             else
-              ref="$(git ls-remote --symref https://github.com/DangerMouseUK/oss-core HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\).*#\1#p')"
+              ref="$(git ls-remote --symref https://github.com/osubspace/oss-core HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\).*#\1#p')"
               echo "::warning title=Release::oss-core has no ${tag}; falling back to its default branch (${ref}). The release notes record the exact commit."
             fi
           fi
@@ -202,7 +202,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           ref: ${{ steps.core.outputs.ref }}
           path: oss-core
 
@@ -241,12 +241,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-client
+          repository: osubspace/oss-client
           ref: ${{ needs.check.outputs.tag }}
           path: oss-client
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           ref: ${{ needs.check.outputs.core_ref }}
           path: oss-core
 
@@ -392,12 +392,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-client
+          repository: osubspace/oss-client
           ref: ${{ needs.check.outputs.tag }}
           path: oss-client
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           ref: ${{ needs.check.outputs.core_ref }}
           path: oss-core
 

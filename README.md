@@ -9,7 +9,7 @@ been up for twenty years.
 **`oss-client` is the Open SubSpace client, a new client for that game**, written from scratch in Rust. It speaks the
 protocol the existing zones speak — it has played on a zone running **subgame**, the original
 server software, and it plays on
-[oss-server](https://github.com/DangerMouseUK/oss-server). It is cross-platform, it runs at
+[oss-server](https://github.com/osubspace/oss-server). It is cross-platform, it runs at
 whatever resolution and refresh rate your display has, it takes a gamepad, and it does not
 need a Continuum install to start: Continuum's own graphics and sounds are bundled in
 `assets/classic` ([what they are, and whose](assets/classic/README.md)), and an install of
@@ -20,24 +20,24 @@ your own overrides them if you point at one.
 ![Spectating another ship](docs/images/spectating.png)
 
 *Both frames are this client, in the zone that ships with
-[oss-server](https://github.com/DangerMouseUK/oss-server), taken with `--screenshot`.*
+[oss-server](https://github.com/osubspace/oss-server), taken with `--screenshot`.*
 
 ## The project
 
 | Repository | What it is | Licence |
 |---|---|---|
-| [oss-core](https://github.com/DangerMouseUK/oss-core) | The shared half: packets, transport, map and settings formats, physics, and a conformance suite anyone can run | MIT |
-| [oss-server](https://github.com/DangerMouseUK/oss-server) | The zone server. Runs an existing ASSS zone directory unchanged | GPL-2.0-or-later |
+| [oss-core](https://github.com/osubspace/oss-core) | The shared half: packets, transport, map and settings formats, physics, and a conformance suite anyone can run | MIT |
+| [oss-server](https://github.com/osubspace/oss-server) | The zone server. Runs an existing ASSS zone directory unchanged | GPL-2.0-or-later |
 | **oss-client** — you are here | The game client, plus `oss-session` and a headless bot | GPL-2.0-or-later |
 
 ## Play
 
-`oss-client` uses the shared crates in [oss-core](https://github.com/DangerMouseUK/oss-core)
+`oss-client` uses the shared crates in [oss-core](https://github.com/osubspace/oss-core)
 as a **sibling checkout**, so clone both:
 
 ```sh
-git clone https://github.com/DangerMouseUK/oss-core
-git clone https://github.com/DangerMouseUK/oss-client
+git clone https://github.com/osubspace/oss-core
+git clone https://github.com/osubspace/oss-client
 cd oss-client
 cargo run --release
 ```
@@ -60,7 +60,7 @@ characters go to the chat line as they do in SubSpace and Continuum, and Enter s
 [docs/playing.md](docs/playing.md) has the rest — the chat prefixes, the commands the
 client answers itself, macros and replays.
 
-No zone to hand? Run one: [oss-server](https://github.com/DangerMouseUK/oss-server) with no
+No zone to hand? Run one: [oss-server](https://github.com/osubspace/oss-server) with no
 arguments is a working zone on port 5000. Or fly on your own:
 
 ```sh
@@ -97,7 +97,7 @@ below), reached the arena with the map and settings loaded and nothing dropped i
 direction.
 
 **It passes the protocol conformance suite's client checks.** oss-core's
-[`oss-conformance`](https://github.com/DangerMouseUK/oss-core/blob/main/docs/conformance.md)
+[`oss-conformance`](https://github.com/osubspace/oss-core/blob/main/docs/conformance.md)
 can act as a zone and check whatever connects to it. Run it, then point this client at it:
 
 ```sh
@@ -119,11 +119,11 @@ the same command prints `13 0 2`.
 
 **Its physics are the server's physics.** `oss-sim` — the deterministic 100 Hz integer
 simulation of ships, weapons and collision — lives in
-[oss-core](https://github.com/DangerMouseUK/oss-core) and is used by this client to predict
+[oss-core](https://github.com/osubspace/oss-core) and is used by this client to predict
 and by `oss-server` to validate. One body of code, no floating point, so prediction and
 anti-cheat cannot drift apart into false positives. Every arena setting it reads, and where
 the meaning of that setting was established, is written down in
-[oss-sim's SETTINGS.md](https://github.com/DangerMouseUK/oss-core/blob/main/crates/oss-sim/SETTINGS.md).
+[oss-sim's SETTINGS.md](https://github.com/osubspace/oss-core/blob/main/crates/oss-sim/SETTINGS.md).
 
 **It reads Continuum's own files.** `oss-assets` decodes `.bm2` and `.wa2` as well as
 `.bmp`, `.png`, `.jpg`, `.gif` and `.wav`, so `--continuum-dir` gives you the graphics and
@@ -194,7 +194,7 @@ Run `oss-client --help` for every flag.
 | `oss-assets` | `.bm2`/`.bmp`/`.png`/`.jpg`/`.gif` and `.wa2`/`.wav` decoders, and the asset search path | MIT |
 
 The simulation (`oss-sim`, MIT) lives in
-[oss-core](https://github.com/DangerMouseUK/oss-core), shared with the server.
+[oss-core](https://github.com/osubspace/oss-core), shared with the server.
 
 ## Contributing
 
@@ -224,7 +224,7 @@ Copyright (c) 2026 The Open SubSpace contributors.
 
 GPL-2.0-or-later (see [`LICENSE`](LICENSE)). The `oss-assets` crate is MIT so that bots and
 tools can reuse it. The split across the three repositories is deliberate:
-[oss-core](https://github.com/DangerMouseUK/oss-core) is MIT so that anyone's bot, tool or
+[oss-core](https://github.com/osubspace/oss-core) is MIT so that anyone's bot, tool or
 alternative client can build on it whatever licence they use, while the client and server
 are GPL so that the playable game and the server behind it stay open, and so does anything
 built from them.

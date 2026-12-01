@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0-dev10"
 edition = "2024"
 rust-version = "1.88"
-repository = "https://github.com/DangerMouseUK/oss-client"
+repository = "https://github.com/osubspace/oss-client"
 
 [workspace.dependencies]
 # Shared crates from the sibling oss-core checkout (see README "Building").
