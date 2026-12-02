@@ -15,6 +15,13 @@ oss-sim.workspace = true
 flate2 = "1"
 log = "0.4"
 
+# The machine id and timezone bias a login carries (`src/machine.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Time", "Win32_Foundation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
 

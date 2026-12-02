@@ -1920,6 +1920,11 @@ fn apply_settings(o: &Options, opts: &mut ServerOptions) {
     opts.security = o.security.clone();
     opts.known_servers = known_servers_path(o);
     opts.identities = identities_path(o);
+    opts.machine_id_file = o
+        .settings_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|d| d.join(oss_session::machine::MACHINE_ID_FILE));
 }
 
 /// `identities.txt` beside the settings file for your OpenSec identity keys, unless

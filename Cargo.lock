@@ -2299,11 +2299,13 @@ name = "oss-session"
 version = "0.1.0-dev10"
 dependencies = [
  "flate2",
+ "libc",
  "log",
  "oss-formats",
  "oss-net",
  "oss-proto",
  "oss-sim",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

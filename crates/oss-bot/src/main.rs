@@ -427,7 +427,7 @@ fn main() {
             password: opts.password.clone(),
             arena: opts.arena.clone(),
             ship: opts.ship,
-            machine_id: 0x0B07_0000 + i as u32,
+            machine_id: bot_machine_id(i),
             new_user: opts.new_user,
             ..Default::default()
         };
@@ -538,6 +538,13 @@ fn main() {
 }
 
 /// `:name:text` → (name, text), Continuum's private-message syntax.
+/// Bot `i`'s machine id: one of its own, so a zone can tell the bots of a
+/// swarm apart and a ban on one does not reach the rest. Not the computer's,
+/// which every bot would otherwise share.
+fn bot_machine_id(i: usize) -> u32 {
+    0x0B07_0000 + i as u32
+}
+
 fn private_chat(text: &str) -> Option<(&str, &str)> {
     let (to, msg) = text.strip_prefix(':')?.split_once(':')?;
     (!to.is_empty()).then_some((to, msg))
@@ -546,6 +553,13 @@ fn private_chat(text: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_bot_keeps_its_own_machine_id() {
+        assert_eq!(bot_machine_id(0), 0x0B07_0000);
+        assert_eq!(bot_machine_id(1), 0x0B07_0001);
+        assert_eq!(bot_machine_id(41), 0x0B07_0029);
+    }
 
     use oss_session::security::{Era, MechanismInUse};
     use oss_session::test_zone::dummy_mechanism;

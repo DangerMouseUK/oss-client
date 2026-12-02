@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod directory;
+pub mod machine;
 pub mod map;
 pub mod replay;
 pub mod security;
@@ -134,8 +135,15 @@ pub struct SessionConfig {
     pub ship: u8,
     /// Screen size reported to the server (affects what it sends you).
     pub resolution: (u16, u16),
+    /// The machine id the login carries. The default is this computer's, the
+    /// way the original SubSpace client chooses it ([`machine::machine_id`]);
+    /// zones ban and link aliases by it, so it must not be one value shared by
+    /// every copy. A program running many sessions at once, such as a bot
+    /// swarm, gives each its own.
     pub machine_id: u32,
-    /// Minutes from UTC.
+    /// UTC minus local time, in minutes, as Windows keeps it: 0 in London, 300
+    /// in New York. The default is this computer's standard bias
+    /// ([`machine::timezone_bias`]).
     pub timezone_bias: i16,
     /// Set the arena-entry packet's optional-graphics byte: *"send me every LVZ
     /// file, including the ones this arena marks optional"*. Bots usually don't
@@ -232,8 +240,8 @@ impl Default for SessionConfig {
             arena: None,
             ship: SPECTATOR,
             resolution: (1920, 1080),
-            machine_id: 0x0C55_0C55,
-            timezone_bias: 0,
+            machine_id: machine::machine_id(None),
+            timezone_bias: machine::timezone_bias(),
             want_lvz: false,
             new_user: false,
             client: client::vie(),

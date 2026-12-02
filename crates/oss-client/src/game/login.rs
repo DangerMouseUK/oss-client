@@ -178,6 +178,7 @@ impl Default for Login {
                 security: Default::default(),
                 known_servers: None,
                 identities: None,
+                machine_id_file: None,
                 new_user: false,
             }),
         }
@@ -790,6 +791,7 @@ mod tests {
             .unwrap(),
             known_servers: Some(PathBuf::from("known.txt")),
             identities: Some(PathBuf::from("ids.txt")),
+            machine_id_file: Some(PathBuf::from("mid.txt")),
             new_user: true,
         };
 

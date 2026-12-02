@@ -101,6 +101,9 @@ pub struct ServerOptions {
     pub known_servers: Option<PathBuf>,
     /// Your OpenSec identity keys, one per zone; `None` offers no identity.
     pub identities: Option<PathBuf>,
+    /// Where to keep a machine id on a computer with no volume serial to send
+    /// ([`oss_session::machine::machine_id`]); `None` makes one per run there.
+    pub machine_id_file: Option<PathBuf>,
     /// Say yes, without asking, when the zone offers to create a name it does
     /// not know ([`SessionConfig::new_user`]). The graphical client asks the
     /// player instead; this is for scripted runs.
@@ -125,6 +128,7 @@ impl fmt::Debug for ServerOptions {
             .field("security", &self.security)
             .field("known_servers", &self.known_servers)
             .field("identities", &self.identities)
+            .field("machine_id_file", &self.machine_id_file)
             .field("new_user", &self.new_user)
             .finish()
     }
@@ -222,6 +226,7 @@ impl Online {
             arena: opts.arena.clone(),
             ship: opts.ship,
             resolution,
+            machine_id: oss_session::machine::machine_id(opts.machine_id_file.as_deref()),
             want_lvz: true,
             new_user: opts.new_user,
             client: supplied
@@ -896,6 +901,7 @@ mod tests {
             security: SecurityMode::Auto,
             known_servers: None,
             identities: None,
+            machine_id_file: None,
             new_user: false,
         }
     }

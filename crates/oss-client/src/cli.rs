@@ -489,6 +489,7 @@ fn parse_args(
                 security: security.clone().unwrap_or_default(),
                 known_servers: None,
                 identities: None,
+                machine_id_file: None,
                 new_user,
             });
             // A zone named with no password goes by way of the start-up screen,
