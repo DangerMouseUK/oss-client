@@ -64,6 +64,8 @@ struct Zone {
     login_flags: Option<u8>,
     /// That byte for every login received, in order.
     logins: Vec<u8>,
+    /// Every login's password field, machine id and timezone bias, in order.
+    login_fields: Vec<(Vec<u8>, u32, i16)>,
     /// Arena requests received.
     go_arenas: usize,
     /// The login reply's demographics byte: non-zero asks for the form.
@@ -121,6 +123,8 @@ impl Zone {
                 self.got_login = l.name.to_str().map(str::to_string);
                 self.login_flags = Some(l.flags);
                 self.logins.push(l.flags);
+                self.login_fields
+                    .push((l.password.0.to_vec(), l.machine_id, l.timezone_bias));
                 self.login_wire = Some((pkt.len(), l.kind, l.client_version));
                 self.redirect_id = Some(l.redirect_id);
                 let code = match self.names {
@@ -349,6 +353,21 @@ fn an_unknown_name_is_offered_and_created_on_the_same_connection() {
     }
     assert!(logged_in);
     assert_eq!(zone.logins, [0, 1], "the same connection, asking to create");
+
+    // Both logins carry the password as typed, and this computer's machine id
+    // and timezone bias. The second is what the zone stores as the new name's
+    // password, so it must be exactly what the player will type next time.
+    let cfg = client.config();
+    let mut typed = [0u8; 32];
+    typed[..2].copy_from_slice(b"pw");
+    for (i, (password, machine_id, bias)) in zone.login_fields.iter().enumerate() {
+        assert_eq!(password[..], typed[..], "login {i}: the password as typed");
+        assert_eq!(*machine_id, cfg.machine_id, "login {i}: the machine id");
+        assert_eq!(*bias, cfg.timezone_bias, "login {i}: the timezone bias");
+    }
+    assert_eq!(zone.login_fields.len(), 2);
+    assert_eq!(cfg.machine_id, oss_session::machine::machine_id(None));
+    assert_eq!(cfg.timezone_bias, oss_session::machine::timezone_bias());
 }
 
 /// `SessionConfig::new_user` answers the offer by itself, for scripts and the
