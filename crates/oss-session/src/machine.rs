@@ -178,7 +178,10 @@ mod sys {
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         // SAFETY: both pointers are to live, valid values for the call.
         let r = unsafe { libc::localtime_r(&t, &mut tm) };
-        (!r.is_null()).then_some(i64::from(tm.tm_gmtoff))
+        // `tm_gmtoff` is a `c_long`: already `i64` on 64-bit targets, `i32` on 32-bit ones.
+        #[allow(clippy::useless_conversion)]
+        let gmtoff = i64::from(tm.tm_gmtoff);
+        (!r.is_null()).then_some(gmtoff)
     }
 }
 
