@@ -12,6 +12,13 @@
 //! * **With a name and a zone filled in and the password box empty**,
 //!   [`Recall`] asks the store for a saved password, and puts it in the box and
 //!   ticks Remember if there is one. It never writes over anything typed.
+//!   The box shows only stars, so a player may not see it was filled: the
+//!   first key typed into a password put there this way replaces it rather
+//!   than adding to it, and Backspace clears it.
+//! * **After a login from the form**, the form comes back with what was sent
+//!   still in the box, and the store is not asked again for that name and
+//!   zone ([`Recall::after_attempt`]): a player who clears the box to retype
+//!   a refused password gets an empty box, not the saved one back.
 //! * **When the zone accepts the login** -- not before, so a mistyped password
 //!   is never kept -- [`settle`] saves the password if Remember is ticked, and
 //!   deletes any saved one if it is not.
@@ -195,6 +202,17 @@ pub struct Recall {
 }
 
 impl Recall {
+    /// For the form coming back after a login made from it: the name and zone
+    /// it was made with count as asked about already, so emptying the box does
+    /// not bring the saved password back. Another name or zone is asked about
+    /// as usual.
+    pub fn after_attempt(login: &Login) -> Self {
+        Self {
+            asked: account_of(login),
+            ..Self::default()
+        }
+    }
+
     /// One frame's worth: notices a new name or zone, asks once it has stopped
     /// changing, and fills the box when the answer comes.
     pub fn tick(&mut self, login: &mut Login, store: &Arc<dyn PasswordStore>, now: Instant) {
@@ -210,6 +228,7 @@ impl Recall {
                     {
                         login.password = password;
                         login.remember = true;
+                        login.recalled = true;
                         self.filled_for = Some(asked_for.clone());
                     }
                     self.pending = None;
@@ -266,6 +285,7 @@ impl Recall {
             Some(filled) if account_of(login).as_ref() != Some(filled) => {
                 login.password.clear();
                 login.remember = false;
+                login.recalled = false;
                 self.filled_for = None;
                 true
             }
@@ -623,5 +643,144 @@ mod tests {
         let fields = l.fields();
         let at = fields.iter().position(|f| *f == Field::Remember);
         assert_eq!(at, Some(2), "under the password");
+    }
+}
+
+/// A saved password in the box, then the player types: what the login is sent with.
+#[cfg(test)]
+mod typing_over_a_saved_password {
+    use super::*;
+    use crate::game::login::{Choice, Field};
+    use oss_credstore::MemoryStore;
+    use winit::keyboard::KeyCode;
+
+    const SAVED: &str = "Invented12";
+
+    fn store() -> Arc<dyn PasswordStore> {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", "zone.example:5000"), SAVED)
+            .expect("saved");
+        mem
+    }
+
+    /// The name and zone remembered and the cursor on the password, as the
+    /// start-up screen opens when a name was remembered.
+    fn form() -> Login {
+        let mut l = Login::default();
+        l.name = "Pilot".into();
+        l.server = "zone.example:5000".into();
+        l.set_vault(true);
+        l.focus_on(Field::Password);
+        l
+    }
+
+    /// One frame as the app runs it: the store's side first, then the keys.
+    fn frame(
+        r: &mut Recall,
+        l: &mut Login,
+        s: &Arc<dyn PasswordStore>,
+        typed: &str,
+        keys: &[KeyCode],
+    ) {
+        r.tick(l, s, Instant::now());
+        let mut strokes: Vec<Stroke> = keys.iter().copied().map(Stroke::press).collect();
+        strokes.extend(typed.chars().map(Stroke::text));
+        l.input(&strokes, false);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    /// Frames with no keys for at least `at_least`, then until `done`; five
+    /// seconds at most.
+    fn wait(
+        r: &mut Recall,
+        l: &mut Login,
+        s: &Arc<dyn PasswordStore>,
+        at_least: Duration,
+        done: fn(&Login) -> bool,
+    ) {
+        let start = Instant::now();
+        while (start.elapsed() < at_least || !done(l)) && start.elapsed() < Duration::from_secs(5) {
+            frame(r, l, s, "", &[]);
+        }
+    }
+
+    /// Types `pw` a letter a frame, then Play: the password the login carries.
+    fn type_and_play(
+        r: &mut Recall,
+        l: &mut Login,
+        s: &Arc<dyn PasswordStore>,
+        pw: &str,
+    ) -> String {
+        for c in pw.chars() {
+            frame(r, l, s, &c.to_string(), &[]);
+        }
+        match l.play() {
+            Some(Choice::Connect(o)) => o.password.clone(),
+            _ => panic!("Play should connect"),
+        }
+    }
+
+    /// The box fills before the player types; typing replaces what is there.
+    #[test]
+    fn typing_into_a_filled_box_replaces_it() {
+        let s = store();
+        let (mut r, mut l) = (Recall::default(), form());
+        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
+            !l.password.is_empty()
+        });
+        assert_eq!(l.password, SAVED, "the box was filled before any key");
+        assert!(l.recalled);
+        assert_eq!(type_and_play(&mut r, &mut l, &s, "abc"), "abc");
+    }
+
+    /// The player, seeing only stars, types the saved password anyway: it
+    /// goes once, not twice.
+    #[test]
+    fn typing_the_saved_password_over_itself_sends_it_once() {
+        let s = store();
+        let (mut r, mut l) = (Recall::default(), form());
+        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
+            !l.password.is_empty()
+        });
+        assert_eq!(type_and_play(&mut r, &mut l, &s, SAVED), SAVED);
+    }
+
+    /// The form back after a refusal, as the app rebuilds it: what was sent
+    /// still in the box. The player clears it with a held Backspace; the box
+    /// stays empty well past the store's pause, and what is typed is sent.
+    #[test]
+    fn a_box_cleared_after_a_refusal_stays_empty() {
+        let s = store();
+        let mut l = form();
+        l.password = "Invented12Invented12".into();
+        l.remember = true;
+        let mut r = Recall::after_attempt(&l);
+        wait(&mut r, &mut l, &s, 2 * SETTLE, |_| true);
+        frame(&mut r, &mut l, &s, "", &[KeyCode::Backspace; 40]);
+        assert!(l.password.is_empty(), "cleared");
+        wait(&mut r, &mut l, &s, 2 * SETTLE, |_| true);
+        assert!(l.password.is_empty(), "not filled again");
+        assert_eq!(type_and_play(&mut r, &mut l, &s, "abc"), "abc");
+    }
+
+    /// A filled box left alone plays with the saved password, and one
+    /// Backspace empties it rather than taking off its last letter.
+    #[test]
+    fn a_filled_box_left_alone_or_backspaced() {
+        let s = store();
+        let (mut r, mut l) = (Recall::default(), form());
+        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
+            !l.password.is_empty()
+        });
+        match l.play() {
+            Some(Choice::Connect(o)) => assert_eq!(o.password, SAVED),
+            _ => panic!("Play should connect"),
+        }
+        frame(&mut r, &mut l, &s, "", &[KeyCode::Backspace]);
+        assert!(
+            l.password.is_empty(),
+            "one Backspace clears a saved password"
+        );
+        assert!(!l.recalled);
     }
 }

@@ -1176,6 +1176,10 @@ impl App {
                 match (login, failed) {
                     (Some(mut login), err) => {
                         login.error = err.or(give_up);
+                        // Not asked again for this name and zone: a player who
+                        // clears the box to retype a refused password must not
+                        // find the saved one back in it.
+                        let recall = crate::game::remember::Recall::after_attempt(&login);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -1184,7 +1188,7 @@ impl App {
                                 &self.options.directories,
                             ),
                             spots: Spots::default(),
-                            recall: Default::default(),
+                            recall,
                             hold: None,
                             held_for_command_line: false,
                         }));

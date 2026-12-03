@@ -110,6 +110,10 @@ pub struct Login {
     /// "Remember password" is ticked. Unticked to begin with: remembering a
     /// password is the player's choice.
     pub remember: bool,
+    /// The box holds a saved password the store put there, not one typed:
+    /// the first key typed into it replaces it, as a Windows password box
+    /// tabbed into does.
+    pub recalled: bool,
     /// This machine has a password store, so the Remember line is on the form.
     vault: bool,
     /// The account whose saved password the player has just unticked, for the
@@ -139,6 +143,7 @@ impl fmt::Debug for Login {
             .field("focus", &self.focus)
             .field("error", &self.error)
             .field("remember", &self.remember)
+            .field("recalled", &self.recalled)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
             .field("base", &self.base)
@@ -163,6 +168,7 @@ impl Default for Login {
             focus: 0,
             error: None,
             remember: false,
+            recalled: false,
             vault: false,
             forget: None,
             base: Box::new(ServerOptions {
@@ -459,6 +465,15 @@ impl Login {
             } else {
                 MAX_FIELD
             };
+            let editing = self.focused() == Field::Password
+                && (stroke.text.is_some_and(|c| !c.is_control())
+                    || stroke.key == Some(KeyCode::Backspace));
+            if editing && std::mem::take(&mut self.recalled) {
+                self.password.clear();
+                if stroke.key == Some(KeyCode::Backspace) {
+                    continue;
+                }
+            }
             if let Some(c) = stroke.text
                 && let Some(t) = self.text_mut()
                 && !c.is_control()
