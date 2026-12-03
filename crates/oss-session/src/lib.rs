@@ -297,6 +297,11 @@ pub struct RemotePosition {
     pub energy: Option<u16>,
     /// Server time of the update (low 16 bits for small packets, extended).
     pub server_ticks: u32,
+    /// How old the report already was when the server stamped it: the sender's
+    /// upload time in ticks, as the server measured it (`server_ticks` minus the
+    /// sender's own stamp). The original clients carry a remote ship forward by
+    /// this plus their own `now - server_ticks`.
+    pub c2s_latency: u8,
     /// A weapon fired with this update.
     pub weapon: Option<WeaponInfo>,
 }
@@ -827,6 +832,7 @@ impl Session {
                     && let Some(pid) = self.pid
                 {
                     self.update_position(
+                        None,
                         pid,
                         RemotePosition {
                             x: p.x,
@@ -838,6 +844,7 @@ impl Session {
                             bounty: p.bounty,
                             energy: Some(p.energy.max(0) as u16),
                             server_ticks: p.time,
+                            c2s_latency: 0,
                             weapon: (p.weapon.kind() != 0).then_some(p.weapon),
                         },
                     );
@@ -1443,6 +1450,7 @@ impl Session {
                     oss_proto::PositionTail::None => None,
                 };
                 self.update_position(
+                    Some(now_ticks),
                     pid,
                     RemotePosition {
                         x: p.x,
@@ -1454,6 +1462,7 @@ impl Session {
                         bounty: p.bounty as u16,
                         energy,
                         server_ticks: extend_ticks(now_ticks, p.time),
+                        c2s_latency: p.c2s_latency,
                         weapon: None,
                     },
                 );
@@ -1462,6 +1471,7 @@ impl Session {
                 self.weapons_received = self.weapons_received.wrapping_add(1);
                 let now_ticks = self.server_ticks(now_ms);
                 self.update_position(
+                    Some(now_ticks),
                     w.player_id as i16,
                     RemotePosition {
                         x: w.x,
@@ -1473,6 +1483,7 @@ impl Session {
                         bounty: w.bounty,
                         energy: None,
                         server_ticks: extend_ticks(now_ticks, w.time),
+                        c2s_latency: w.c2s_latency,
                         weapon: (w.weapon.kind() != 0).then_some(w.weapon),
                     },
                 );
@@ -1584,13 +1595,31 @@ impl Session {
         }
     }
 
-    fn update_position(&mut self, pid: i16, pos: RemotePosition) {
+    /// Takes a position report for `pid`, unless it is out of order or its stamp
+    /// is bad. `now_ticks` is the server clock now. Playing a recording back
+    /// skips the check against it: a recording's clock is noted when recording
+    /// starts, usually before the time sync, so it can be far from the stamps.
+    ///
+    /// The two tests are the original client's (nullspace
+    /// `IsNewerPositionPacket` and the check before it, MIT): a stamp
+    /// [`FUTURE_STAMP`] ticks or more ahead of the clock is thrown away, so one bad
+    /// stamp cannot get in; and a report older than the last one is dropped only
+    /// when it is *slightly* older, so that if a bad stamp did get in, the next
+    /// good one, being far from it, replaces it instead of every later report
+    /// being refused as out of order for minutes.
+    fn update_position(&mut self, now_ticks: Option<u32>, pid: i16, pos: RemotePosition) {
+        if !self.playback
+            && now_ticks
+                .is_some_and(|now| pos.server_ticks.wrapping_sub(now) as i32 >= FUTURE_STAMP)
+        {
+            return;
+        }
         if let Some(p) = self.players.get_mut(&pid) {
-            // Drop out-of-order updates.
-            if let Some(old) = p.position
-                && (pos.server_ticks.wrapping_sub(old.server_ticks) as i32) < 0
-            {
-                return;
+            if let Some(old) = p.position {
+                let newer = pos.server_ticks.wrapping_sub(old.server_ticks) as i32;
+                if (-STAMP_RESYNC..0).contains(&newer) {
+                    return;
+                }
             }
             p.position = Some(pos);
             self.events.push_back(SessionEvent::PlayerMoved(pid));
@@ -2276,8 +2305,12 @@ impl Session {
             weapon: pos.weapon,
             extra: None,
         };
-        // Weapon packets matter more than plain movement: send those reliably.
-        self.send(&packet, pos.weapon.kind() != 0);
+        // Unreliable, weapons included, as the original client sends them. A
+        // reliable one that is lost is held back for its resend, and so is every
+        // reliable packet after it; servers pass a late weapon on to everyone even
+        // though it is older than the last position, so other players saw the ship
+        // thrown back to where it fired from and then forward again.
+        self.send(&packet, false);
         self.flush(now_ms);
     }
 
@@ -2398,6 +2431,14 @@ impl Session {
         self.send(&SetFreq { freq }, true);
     }
 }
+
+/// A position stamp this many ticks or more ahead of the clock is a bad one and is
+/// dropped (3 s; the original client's figure).
+const FUTURE_STAMP: i32 = 300;
+
+/// A report older than the last one by more than this many ticks replaces it
+/// rather than being dropped as out of order (the original client's figure).
+const STAMP_RESYNC: i32 = 999;
 
 /// Extends a 16-bit server timestamp to the full tick count nearest `now`.
 fn extend_ticks(now: u32, low: u16) -> u32 {
@@ -2866,6 +2907,134 @@ mod tests {
         let ms = |ticks: u32| now + u64::from(ticks) * 10;
         assert!(!s.position_due(ms(interval - 1)));
         assert!(s.position_due(ms(interval + 2)));
+    }
+
+    fn player(pid: i16) -> Player {
+        Player {
+            pid,
+            name: format!("p{pid}"),
+            squad: String::new(),
+            ship: 0,
+            freq: 0,
+            kill_points: 0,
+            flag_points: 0,
+            wins: 0,
+            losses: 0,
+            flags: 0,
+            position: None,
+        }
+    }
+
+    /// Positions that carry a weapon go out unreliably like the rest, as the
+    /// original client sends them. A lost reliable one was held back for its
+    /// resend (and held back every reliable packet behind it), and the server
+    /// still passed it on, so other players saw the ship thrown back to where it
+    /// had fired from.
+    #[test]
+    fn weapon_positions_are_sent_unreliably() {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.players.insert(7, player(7));
+        s.pid = Some(7);
+        let mut w = WeaponInfo::default();
+        w.set_kind(oss_proto::position::weapon_type::BULLET);
+        s.send_position(
+            10_000,
+            &OwnPosition {
+                weapon: w,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.connection().queued_reliable(), 0);
+    }
+
+    /// A small position packet for `pid` stamped `time` (low 16 bits).
+    fn small_position(pid: u8, time: u16, x: i16) -> Vec<u8> {
+        let mut b = Vec::new();
+        oss_proto::S2CPosition {
+            time,
+            x,
+            y: 8000,
+            player_id: pid,
+            c2s_latency: 4,
+            ..Default::default()
+        }
+        .encode(&mut b);
+        b
+    }
+
+    fn moved(s: &mut Session) -> bool {
+        let mut any = false;
+        while let Some(e) = s.poll_event() {
+            any |= matches!(e, SessionEvent::PlayerMoved(3));
+        }
+        any
+    }
+
+    /// The original client's two stamp checks. A stamp three seconds or more
+    /// ahead of the clock is thrown away; and if a bad stamp is held anyway (the
+    /// clock itself moved back), the next good report is far from it and replaces
+    /// it, where it used to be refused as out of order -- and every report after
+    /// it, for as long as the bad stamp stayed ahead: the ship froze.
+    #[test]
+    fn a_bad_position_stamp_cannot_freeze_a_player() {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.players.insert(3, player(3));
+        let now_ms = 2_000_000;
+        let now = s.server_ticks(now_ms);
+        // Far in the future: dropped.
+        s.handle_packet(now_ms, &small_position(3, (now + 500) as u16, 100));
+        assert!(!moved(&mut s));
+        assert!(s.player(3).unwrap().position.is_none());
+        // A good one is taken, latency byte and all.
+        s.handle_packet(now_ms, &small_position(3, (now - 5) as u16, 200));
+        assert!(moved(&mut s));
+        let p = s.player(3).unwrap().position.unwrap();
+        assert_eq!((p.x, p.server_ticks, p.c2s_latency), (200, now - 5, 4));
+        // Slightly older than that: out of order, dropped.
+        s.handle_packet(now_ms, &small_position(3, (now - 8) as u16, 300));
+        assert!(!moved(&mut s));
+        // A stamp held from before the clock moved back by 20 s...
+        s.players.get_mut(&3).unwrap().position = Some(RemotePosition {
+            server_ticks: now + 2_000,
+            ..p
+        });
+        // ...gives way to the next good report.
+        s.handle_packet(now_ms, &small_position(3, now as u16, 400));
+        assert!(moved(&mut s));
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 400);
+    }
+
+    /// Playing back, the recording's clock is only what was noted when recording
+    /// started, often before the time sync and thousands of ticks off the
+    /// server's: a stamp "ahead" of it is not a bad one, and is kept.
+    #[test]
+    fn playback_keeps_positions_stamped_ahead_of_the_recordings_clock() {
+        let mut s = Session::playback(SessionConfig::default(), 0);
+        s.players.insert(3, player(3));
+        let rec = |kind, data: Vec<u8>| oss_formats::replay::Record {
+            kind,
+            time_ms: 0,
+            data,
+        };
+        s.feed(
+            0,
+            &rec(
+                oss_formats::replay::RecordKind::Meta,
+                b"server_ticks=500000".to_vec(),
+            ),
+        );
+        let now = s.server_ticks(0);
+        assert_eq!(now, 500_000);
+        s.feed(
+            0,
+            &rec(
+                oss_formats::replay::RecordKind::ServerPacket,
+                small_position(3, (now + 2_000) as u16, 100),
+            ),
+        );
+        assert!(moved(&mut s));
     }
 
     /// A zone whose billing server is down answers every login with

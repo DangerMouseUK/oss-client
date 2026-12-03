@@ -24,6 +24,27 @@ pub fn remote_state(p: &RemotePosition) -> RemoteState {
     }
 }
 
+/// How many ticks to carry a remote report forward when it is applied to a world
+/// at `tick` (the simulation tick it is placed at, not the wall clock: the world
+/// then steps on from there). `rtt_ms` is this client's round trip to the server.
+///
+/// As the original client does it ("lag time = ping + timediff"; nullspace
+/// `GetTimestampDiff` and its callers, MIT): the time since the server stamped
+/// the report, plus how old the report already was when the server got it (the
+/// latency byte the server adds). A difference that is negative or implausibly
+/// large (over 40 s) is replaced by a quarter of the round trip, at most 15 ticks.
+/// Leaving the latency out showed every ship where it was one upload ago, and a
+/// weapon report that arrived late put its ship back where it had fired from.
+pub fn remote_age(tick: u32, p: &RemotePosition, rtt_ms: u64) -> u32 {
+    let since = tick.wrapping_sub(p.server_ticks) as i32;
+    let since = if (0..=4000).contains(&since) {
+        since as u32
+    } else {
+        (rtt_ms / 40).min(15) as u32
+    };
+    since + p.c2s_latency as u32
+}
+
 /// The weapon in a weapon packet, for [`World::fire_remote`].
 pub fn remote_weapon(w: WeaponInfo) -> Option<RemoteWeapon> {
     let kind = match w.kind() {
@@ -196,6 +217,24 @@ mod tests {
         for (x, y) in [(100, 200), (10, 20), (300, 300)] {
             assert_eq!(world.map.get(x, y), grid.get(x as u32, y as u32));
         }
+    }
+
+    /// Lag as the original client counts it: the time since the server stamped
+    /// the report plus the latency byte; a nonsense difference falls back to a
+    /// quarter of the round trip, at most 15 ticks.
+    #[test]
+    fn remote_age_adds_the_latency_byte() {
+        let p = RemotePosition {
+            server_ticks: 1_000,
+            c2s_latency: 6,
+            ..Default::default()
+        };
+        assert_eq!(remote_age(1_009, &p, 120), 9 + 6);
+        // The world's tick a little behind the stamp: a quarter of the round trip.
+        assert_eq!(remote_age(998, &p, 120), 3 + 6);
+        assert_eq!(remote_age(998, &p, 2_000), 15 + 6);
+        // Implausibly old.
+        assert_eq!(remote_age(1_000 + 4_001, &p, 0), 6);
     }
 
     #[test]

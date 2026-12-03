@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
-use oss_session::sim::{arena_world, own_position, remote_state, remote_weapon, weapon_for};
+use oss_session::sim::{
+    arena_world, own_position, remote_age, remote_state, remote_weapon, weapon_for,
+};
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
     ArenaSettings, Event, MapObject, Pos, Prize, ProjectileKind, Ship, ShipInput, ShipState,
@@ -1351,7 +1353,6 @@ impl Sandbox {
     fn pump_network(&mut self) {
         let Some(net) = self.net.as_mut() else { return };
         let events = net.pump();
-        let now_ticks = net.session.server_ticks(net.now_ms());
         let mut sim_events = Vec::new();
         for ev in events {
             match ev {
@@ -1429,8 +1430,8 @@ impl Sandbox {
                     else {
                         continue;
                     };
-                    let age = now_ticks.wrapping_sub(pos.server_ticks);
-                    let age = if (age as i32) < 0 { 0 } else { age };
+                    let rtt = self.net.as_ref().map_or(0, |n| n.session.rtt_ms());
+                    let age = remote_age(self.world.tick, &pos, rtt);
                     if pos.x < 0 || pos.y < 0 {
                         // (-1, -1): dead or not yet spawned.
                         if self.world.ships[i].is_alive() {
