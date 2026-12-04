@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    arena_world, own_position, remote_age, remote_state, remote_weapon, report_tick,
+    ClockStep, arena_world, clock_step, own_position, remote_age, remote_state, remote_weapon,
+    report_tick,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -801,30 +802,76 @@ impl Sandbox {
             None => {}
         }
 
+        self.acc += dt;
+        // Behind the server after a long frame: catch up before the reports that
+        // piled up meanwhile are placed. Placed first, they were placed at a time
+        // the world had already passed, and the catch-up then carried every ship
+        // on past where it was.
+        let mut ticks = 0;
+        if let ClockStep::Run(_) = self.sync_clock() {
+            ticks += self.run_ticks(None, &mut edges, u32::MAX);
+        }
         self.pump_network();
 
         if self.leaving && self.can_leave() {
             self.leave = true;
         }
-        self.acc += dt;
-        self.sync_clock();
+        ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
+        self.send_position_if_due();
+        self.check_flags();
+        if self.world.tick / 100 != (self.world.tick.wrapping_sub(ticks)) / 100 {
+            let me = self.me();
+            log::debug!(
+                "tick {} alive {} energy {} ships {} projectiles {}",
+                self.world.tick,
+                me.is_alive(),
+                me.energy_points(),
+                self.world.ships.len(),
+                self.world.projectiles.len()
+            );
+        }
+        let clock = self.clock;
+        self.effects.retain(|e| clock - e.start < e.kind.params().2);
+        self.lvz.expire(clock);
+        self.jitter_left = (self.jitter_left - dt.as_secs_f32()).max(0.0);
+        self.update_engine_sound();
+    }
+
+    /// Runs the ticks due, at most `max` of them; returns how many ran. The rest
+    /// run next frame: thrown away, they left the world behind the server, and
+    /// too far behind, `sync_clock` moves the clock instead.
+    ///
+    /// With no `input` the ticks are a catch-up after a stall and run with no keys
+    /// down: nothing the player held meanwhile happened, and a held fire key
+    /// would otherwise send a shot a tick for the whole stall at once. The keys
+    /// pressed this frame are left for the ticks that follow.
+    fn run_ticks(&mut self, input: Option<&InputState>, edges: &mut Vec<Action>, max: u32) -> u32 {
+        // A catch-up leaves one tick for the frame's own pass, which takes the
+        // keys pressed this frame; with none left they were lost.
+        let floor = if input.is_some() { TICK } else { TICK * 2 };
         let mut ticks = 0;
-        while self.acc >= TICK {
-            let mut ship_input = if self.spectating {
-                ShipInput::default()
-            } else {
-                let mut i = input.ship_input(&edges);
+        while self.acc >= floor && ticks < max {
+            let mut ship_input = if let Some(input) = input.filter(|_| !self.spectating) {
+                let mut i = input.ship_input(edges);
                 if !self.chat.input.is_empty() {
                     // Tab completes names while typing rather than firing. The rest
                     // of the ship keys carry on: in SubSpace you fly while you talk.
                     (i.bomb, i.mine) = (false, false);
                 }
                 i
+            } else {
+                ShipInput::default()
             };
             if self.aim_bot
+                && input.is_some()
                 && let Some(aimed) = self.aim_input()
             {
                 ship_input = aimed;
+            }
+            // Pinned to a host hidden for silence, with nothing sent: keys would
+            // spend energy on shots no one else sees.
+            if self.riding_hidden_host() {
+                ship_input = ShipInput::default();
             }
             // Carrying a ball: Ctrl/Tab shoot it instead of weapons (unless allowed).
             if self.balls.carrying().is_some() && (ship_input.gun || ship_input.bomb) {
@@ -838,7 +885,9 @@ impl Sandbox {
                 ship_input.bomb &= self.ball_rules.allow_bombs;
             }
             // Edge-triggered actions apply to one tick only.
-            edges.clear();
+            if input.is_some() {
+                edges.clear();
+            }
             let mut inputs = vec![ShipInput::default(); self.world.ships.len()];
             let me = self.me_index();
             if let Some(slot) = inputs.get_mut(me) {
@@ -869,29 +918,8 @@ impl Sandbox {
             }
             self.acc -= TICK;
             ticks += 1;
-            if ticks >= MAX_TICKS_PER_FRAME {
-                self.acc = Duration::ZERO;
-                break;
-            }
         }
-        self.send_position_if_due();
-        self.check_flags();
-        if self.world.tick / 100 != (self.world.tick.wrapping_sub(ticks)) / 100 {
-            let me = self.me();
-            log::debug!(
-                "tick {} alive {} energy {} ships {} projectiles {}",
-                self.world.tick,
-                me.is_alive(),
-                me.energy_points(),
-                self.world.ships.len(),
-                self.world.projectiles.len()
-            );
-        }
-        let clock = self.clock;
-        self.effects.retain(|e| clock - e.start < e.kind.params().2);
-        self.lvz.expire(clock);
-        self.jitter_left = (self.jitter_left - dt.as_secs_f32()).max(0.0);
-        self.update_engine_sound();
+        ticks
     }
 
     /// Turns toward the nearest enemy, closes in and fires (testing aid).
@@ -1387,6 +1415,7 @@ impl Sandbox {
                     }
                 }
                 SessionEvent::ShipChanged { pid, ship, freq } => {
+                    self.detach(pid as u16);
                     if pid as u16 == self.me_id {
                         self.place_spawn(freq as u16);
                         let i = self.me_index();
@@ -1408,8 +1437,17 @@ impl Sandbox {
                 }
                 SessionEvent::FreqChanged { pid, freq } => {
                     if let Some(i) = self.world.ship_index(pid as u16) {
-                        self.world.ships[i].freq = freq as u16;
+                        let tick = self.world.tick;
+                        let ship = &mut self.world.ships[i];
+                        ship.freq = freq as u16;
+                        // A killed ship that changes freq is shown again by its next
+                        // report rather than after the rest of the hide (nullspace
+                        // zeroes `enter_delay`, MIT).
+                        if ship.remote && !ship.is_alive() {
+                            ship.state = ShipState::Dead { respawn_tick: tick };
+                        }
                     }
+                    self.detach(pid as u16);
                     if pid as u16 == self.me_id {
                         self.place_spawn(freq as u16);
                     }
@@ -1437,7 +1475,8 @@ impl Sandbox {
                         }
                         continue;
                     }
-                    self.world.set_remote_state(i, &remote_state(&pos), age);
+                    self.world
+                        .place_remote(i, &remote_state(&pos), age, pos.c2s_latency as u32);
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
                         self.world.fire_remote(i, w, &mut sim_events);
                     }
@@ -1486,9 +1525,13 @@ impl Sandbox {
                             self.world.spawn_death_green(x, y, green as i32);
                         }
                     }
+                    self.detach(killed as u16);
                     if killed as u16 != self.me_id {
                         self.world
                             .kill_ship(killed as u16, killer as u16, &mut sim_events);
+                        if killer as u16 == self.me_id {
+                            self.lvz.trigger(oss_proto::objects::mode::KILL, self.clock);
+                        }
                     }
                 }
                 SessionEvent::Chat {
@@ -1794,6 +1837,26 @@ impl Sandbox {
             .map(|d| (d.wrapping_sub(self.world.tick) as i32).max(0) as f32 / 100.0)
     }
 
+    /// `pid` was killed or changed ship or freq: it leaves its host and its
+    /// turrets leave it, you included either way, as the original client does
+    /// (nullspace `DetachPlayer` and `DetachAllChildren`, MIT). The server sends
+    /// nothing for these, so this side has to follow on its own.
+    fn detach(&mut self, pid: u16) {
+        detach_from(
+            &mut self.attachments,
+            &mut self.attached_to,
+            self.me_id,
+            pid,
+        );
+    }
+
+    /// Riding as a turret on a host hidden for silence.
+    fn riding_hidden_host(&self) -> bool {
+        self.attached_to
+            .and_then(|h| self.world.ship_index(h))
+            .is_some_and(|h| !self.world.ships[h].is_alive())
+    }
+
     /// Rides on the host while attached; reports your crown running out.
     fn turret_and_crown(&mut self) {
         if let Some(host) = self.attached_to {
@@ -1805,8 +1868,18 @@ impl Sandbox {
                     me.pos = pos;
                     me.vel = vel;
                 }
-                // Host gone or dead: the server detaches us; stop following meanwhile.
-                _ => self.attached_to = None,
+                // Hidden for silence: still attached, as far as the server knows.
+                // Stay where you were, not moved by the tick or your keys, until
+                // it is heard from again; nothing is sent meanwhile. A host killed
+                // or changing ship or freq is let go of where that is handled.
+                Some(_) => {
+                    let i = self.me_index();
+                    let me = &mut self.world.ships[i];
+                    me.pos = me.prev_pos;
+                    me.vel = Default::default();
+                }
+                // Gone: the server detaches us; stop following meanwhile.
+                None => self.attached_to = None,
             }
         }
         if let Some(d) = self.crown_deadline
@@ -2207,35 +2280,48 @@ impl Sandbox {
     /// Online, keeps the world's tick count on the server's clock: small drift is
     /// corrected by stepping one tick more or less (at most every 10 ticks), a large
     /// jump (a stall, or a clock resync) by moving the clock.
-    fn sync_clock(&mut self) {
-        let Some(net) = self.net.as_ref() else { return };
+    fn sync_clock(&mut self) -> ClockStep {
+        let Some(net) = self.net.as_ref() else {
+            return ClockStep::Keep;
+        };
         let target = net.session.server_ticks(net.now_ms());
+        let behind = target.wrapping_sub(self.world.tick) as i32;
         let pending = (self.acc.as_nanos() / TICK.as_nanos()) as i32;
-        let drift = target.wrapping_sub(self.world.tick) as i32 - pending;
-        if drift.unsigned_abs() > 200 {
-            log::debug!("clock: moved {drift} ticks to the server's");
-            self.world.tick = target;
-            self.acc = Duration::ZERO;
-        } else if drift.abs() > 2 && self.world.tick.wrapping_sub(self.slew_tick) >= 10 {
-            self.slew_tick = self.world.tick;
-            if drift > 0 {
+        let since_slew = self.world.tick.wrapping_sub(self.slew_tick);
+        let step = clock_step(behind, pending, since_slew);
+        match step {
+            ClockStep::Keep => {}
+            ClockStep::Run(n) => self.acc += TICK * n,
+            ClockStep::Nudge => {
+                self.slew_tick = self.world.tick;
                 self.acc += TICK;
-            } else {
+            }
+            ClockStep::Hold => {
+                self.slew_tick = self.world.tick;
                 self.acc = self.acc.saturating_sub(TICK);
             }
+            ClockStep::Jump => {
+                log::debug!("clock: moved {behind} ticks to the server's");
+                self.world.move_clock(target);
+                self.acc = Duration::ZERO;
+            }
         }
+        step
     }
 
     /// Reports what your ship did this tick (weapons, a warp or respawn, greens,
     /// death) to the server.
     fn report(&mut self, events: &[Event]) {
+        let riding_hidden = self.riding_hidden_host();
         let Some(net) = self.net.as_mut() else { return };
         let i = self.world.ship_index(self.me_id).unwrap_or(0);
         let me = &self.world.ships[i];
         let now = net.now_ms();
         // A spectator's own ship is a placeholder: its updates are the camera's
         // (`send_position_if_due`).
-        if !self.spectating {
+        // Riding a host hidden for silence sends no position, as the original
+        // client sends none while the host isn't synchronised (nullspace, MIT).
+        if !self.spectating && !riding_hidden {
             report_tick(&mut net.session, now, me, events);
         }
         for e in events {
@@ -2268,6 +2354,10 @@ impl Sandbox {
                     net.session.send_position(now, &pos);
                 }
             }
+            return;
+        }
+        // Riding a host hidden for silence: nothing until it is heard from again.
+        if self.riding_hidden_host() {
             return;
         }
         let i = self.me_index();
@@ -2422,14 +2512,10 @@ impl Sandbox {
                     self.effect(effect, x, y);
                     self.sound(name, 0.9, Some(*pos));
                 }
-                Event::ShipKilled {
-                    pos, ship, killer, ..
-                } => {
+                Event::ShipKilled { pos, ship, .. } => {
                     if *ship == me {
                         self.lvz
                             .trigger(oss_proto::objects::mode::DEATH, self.clock);
-                    } else if *killer == me {
-                        self.lvz.trigger(oss_proto::objects::mode::KILL, self.clock);
                     }
                     let (x, y) = pos.to_f32();
                     self.effect(EffectKind::ShipExplosion, x, y);
@@ -2792,10 +2878,24 @@ impl FpsCounter {
     }
 }
 
+/// [`Sandbox::detach`]: `pid` leaves its host and its turrets leave it, in the
+/// turret table (rider to host) and in your own `attached_to`.
+fn detach_from(
+    attachments: &mut std::collections::BTreeMap<u16, u16>,
+    attached_to: &mut Option<u16>,
+    me: u16,
+    pid: u16,
+) {
+    attachments.retain(|rider, host| *rider != pid && *host != pid);
+    if pid == me || *attached_to == Some(pid) {
+        *attached_to = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::spawn_area;
     use super::view::lerp_direction;
+    use super::{detach_from, spawn_area};
     use oss_proto::settings::{ClientSettings, SpawnPosition};
 
     #[test]
@@ -2816,6 +2916,30 @@ mod tests {
         assert_eq!(spawn_area(&cs, 0), Some(((100, 200), 5)));
         assert_eq!(spawn_area(&cs, 1), Some(((512, 900), 10)));
         assert_eq!(spawn_area(&cs, 2), Some(((100, 200), 5)));
+    }
+
+    /// A player killed or changing ship or freq leaves its host and its turrets
+    /// leave it; you leave yours when you are that player or its rider.
+    #[test]
+    fn detaching_a_player_frees_its_host_and_its_riders() {
+        // Rider -> host: 5 rides 7, 6 rides 7, you (1) ride 7, 8 rides 9.
+        let table = || std::collections::BTreeMap::from([(5, 7), (6, 7), (1, 7), (8, 9)]);
+        let (mut t, mut me) = (table(), Some(7));
+        detach_from(&mut t, &mut me, 1, 7);
+        assert_eq!(
+            t,
+            std::collections::BTreeMap::from([(8, 9)]),
+            "the host's riders go"
+        );
+        assert_eq!(me, None);
+        let (mut t, mut me) = (table(), Some(7));
+        detach_from(&mut t, &mut me, 1, 5);
+        assert_eq!(t.len(), 3, "one rider goes");
+        assert_eq!(me, Some(7), "you stay on");
+        let (mut t, mut me) = (table(), Some(7));
+        detach_from(&mut t, &mut me, 1, 1);
+        assert_eq!(me, None, "you, killed or changing, let go");
+        assert!(!t.contains_key(&1));
     }
 
     #[test]

@@ -636,6 +636,10 @@ pub struct Session {
     state: State,
     pid: Option<i16>,
     players: BTreeMap<i16, Player>,
+    /// Each player's last position report taken, for the stamp tests. Kept across
+    /// a ship change, where the player's own position is cleared: a report sent
+    /// before the change, arriving after it, is still out of order.
+    last_report: BTreeMap<i16, RemotePosition>,
     settings: Option<Box<ClientSettings>>,
     settings_raw: Vec<u8>,
     map: Option<MapInfo>,
@@ -748,6 +752,7 @@ impl Session {
             state: State::Connecting,
             pid: None,
             players: BTreeMap::new(),
+            last_report: BTreeMap::new(),
             settings: None,
             settings_raw: Vec::new(),
             map: None,
@@ -1269,6 +1274,7 @@ impl Session {
                 // A new arena: forget the old one.
                 self.pid = Some(p.pid);
                 self.players.clear();
+                self.last_report.clear();
                 self.entering_done = false;
                 self.last_position_ticks = None;
                 self.flash_pending = false;
@@ -1298,11 +1304,13 @@ impl Session {
                     };
                     let pid = p.pid;
                     self.players.insert(pid, p);
+                    self.last_report.remove(&pid);
                     self.events.push_back(SessionEvent::PlayerEntered(pid));
                 }
             }
             S2CPacket::PlayerLeaving(p) => {
                 self.players.remove(&p.pid);
+                self.last_report.remove(&p.pid);
                 self.events.push_back(SessionEvent::PlayerLeft(p.pid));
             }
             S2CPacket::MapFilename(m) => {
@@ -1677,16 +1685,18 @@ impl Session {
                 r.server_ticks.wrapping_sub(r.c2s_latency as u32)
             }
         };
-        if let Some(p) = self.players.get_mut(&pid) {
-            if let Some(old) = p.position {
-                let newer = when(&pos).wrapping_sub(when(&old)) as i32;
-                if (-STAMP_RESYNC..0).contains(&newer) {
-                    return;
-                }
+        let Some(p) = self.players.get_mut(&pid) else {
+            return;
+        };
+        if let Some(old) = self.last_report.get(&pid) {
+            let newer = when(&pos).wrapping_sub(when(old)) as i32;
+            if (-STAMP_RESYNC..0).contains(&newer) {
+                return;
             }
-            p.position = Some(pos);
-            self.events.push_back(SessionEvent::PlayerMoved(pid, pos));
         }
+        p.position = Some(pos);
+        self.last_report.insert(pid, pos);
+        self.events.push_back(SessionEvent::PlayerMoved(pid, pos));
     }
 
     /// One entry of an S2C `0x39`/`0x3A` batched position packet, which zones
@@ -1701,12 +1711,12 @@ impl Session {
     /// - bounty and energy are not carried, so they stay as they were;
     /// - the stamp tests are the same as for any other report.
     ///
-    /// Status differs from the original, which keeps the status it had (all of it
-    /// for a small entry, bits 6-7 for a large one). Servers send a small entry
-    /// only while the player's status is 0, and a large one only while bits 6-7
-    /// are clear, so the entry says what the status is: 0, or the large entry's
-    /// own bits. Kept, a cloak dropped or a safe zone left since the last full
-    /// report would stay shown until the next one, up to a second or two later.
+    /// A large entry carries status bits 0-5 and keeps bits 6-7 from before, as
+    /// the original does. A small entry carries no status, and differs from the
+    /// original, which keeps the status it had: servers send a small entry only
+    /// while the player's status is 0, so it means 0. Kept, a cloak dropped or a
+    /// safe zone left since the last full report would stay shown until the next
+    /// one, up to a second or two later.
     fn batched_position(
         &mut self,
         now_ticks: u32,
@@ -1718,7 +1728,7 @@ impl Session {
             return;
         };
         let last = player.position;
-        let status = status.map_or(0, |s| s & 0x3F);
+        let status = status.map_or(0, |s| (s & 0x3F) | (last.map_or(0, |p| p.status) & 0xC0));
         self.update_position(
             Some(now_ticks),
             pid,
@@ -3327,10 +3337,9 @@ mod tests {
     }
 
     /// Batched entries don't carry bounty or energy: those stay as the last full
-    /// report left them. Servers send a small entry only while the player's status
-    /// is 0 and a large one only while bits 6-7 are clear, so status is 0 for a
-    /// small entry and exactly the large entry's bits for a large one; a cloak, UFO
-    /// or warp flash from the last full report is not carried on.
+    /// report left them. A large entry carries status bits 0-5 and keeps 6-7; a
+    /// small one means status 0, since servers send one only then, so a cloak or
+    /// warp flash from the last full report is not carried on.
     #[test]
     fn batched_positions_keep_bounty_and_energy_and_take_status_from_the_entry() {
         use oss_proto::position::status;
@@ -3360,7 +3369,10 @@ mod tests {
         );
         assert!(moved(&mut s));
         let p = s.player(3).unwrap().position.unwrap();
-        assert_eq!(p.status, status::FLASH | status::SAFEZONE);
+        assert_eq!(
+            p.status,
+            status::FLASH | status::SAFEZONE | status::UFO | 0x80
+        );
         assert_eq!((p.x, p.bounty, p.energy), (80, 77, Some(900)));
 
         s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 20, 70, 0, 0))]));
@@ -3607,6 +3619,45 @@ mod tests {
         s.handle_packet(now_ms, &full(now - 8, 8, 200));
         assert!(!moved(&mut s));
         assert_eq!(s.player(3).unwrap().position.unwrap().x, 100);
+    }
+
+    /// A ship change clears the player's position but not the last report's
+    /// stamp, as the original keeps it: a report sent before the change and
+    /// arriving after it is still out of order, and can't show the new ship at the
+    /// old ship's place.
+    #[test]
+    fn a_ship_change_keeps_the_last_reports_stamp() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &small_position(3, (now - 10) as u16, 100));
+        assert!(moved(&mut s));
+        let mut change = Vec::new();
+        s2c::ShipChange {
+            ship: 2,
+            pid: 3,
+            freq: 0,
+        }
+        .encode(&mut change);
+        s.handle_packet(now_ms, &change);
+        assert!(s.player(3).unwrap().position.is_none());
+        s.handle_packet(now_ms, &small_position(3, (now - 12) as u16, 200));
+        assert!(!moved(&mut s), "sent before the change");
+        assert!(s.player(3).unwrap().position.is_none());
+        s.handle_packet(now_ms, &small_position(3, now as u16, 300));
+        assert!(moved(&mut s));
+    }
+
+    /// A player who leaves and comes back starts with no stamp to be older than.
+    #[test]
+    fn a_player_who_leaves_and_returns_starts_afresh() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &small_position(3, now as u16, 100));
+        assert!(moved(&mut s));
+        let mut leave = Vec::new();
+        s2c::PlayerLeaving { pid: 3 }.encode(&mut leave);
+        s.handle_packet(now_ms, &leave);
+        s.players.insert(3, player(3));
+        s.handle_packet(now_ms, &small_position(3, (now - 50) as u16, 200));
+        assert!(moved(&mut s));
     }
 
     #[test]

@@ -10,6 +10,57 @@ use oss_sim::{
 
 use crate::{OwnPosition, RemotePosition, Session, State};
 
+/// Behind the server clock by more than this many ticks, the game clock catches
+/// all of it up at once.
+pub const CLOCK_CATCH_UP: i32 = 10;
+/// Out by more than this many ticks either way, the game clock is moved instead.
+pub const CLOCK_JUMP: u32 = 200;
+
+/// What the game clock does, each frame, to keep to the server's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockStep {
+    /// Close enough.
+    Keep,
+    /// Behind: run this many more ticks, over the next frames.
+    Run(u32),
+    /// A little behind: one tick more.
+    Nudge,
+    /// A little ahead: one tick fewer.
+    Hold,
+    /// Too far out to run or hold: move the clock.
+    Jump,
+}
+
+/// The game clock's step this frame. `behind` is how many ticks the world's clock
+/// is behind the server's, `pending` how many are already due to run, and
+/// `since_slew` how long ago the last [`ClockStep::Nudge`] or [`ClockStep::Hold`]
+/// was.
+///
+/// A frame longer than the simulation runs in one (a stall, entering an arena)
+/// leaves the world behind. All of that is caught up at once: crept back at a tick
+/// in ten, it took the eight seconds after every arena entry, with every ship in
+/// this world drawn that far in the past. A small difference is still nudged
+/// a tick at a time, so the clock's own wobble never shows as a jump; and being
+/// ahead is always held back a tick at a time, since stopping would freeze the
+/// screen.
+pub fn clock_step(behind: i32, pending: i32, since_slew: u32) -> ClockStep {
+    if behind.unsigned_abs() > CLOCK_JUMP {
+        return ClockStep::Jump;
+    }
+    let unscheduled = behind - pending;
+    if unscheduled > CLOCK_CATCH_UP {
+        ClockStep::Run(unscheduled as u32)
+    } else if unscheduled.abs() > 2 && since_slew >= 10 {
+        if unscheduled > 0 {
+            ClockStep::Nudge
+        } else {
+            ClockStep::Hold
+        }
+    } else {
+        ClockStep::Keep
+    }
+}
+
 /// A remote player's reported position, for [`World::set_remote_state`].
 pub fn remote_state(p: &RemotePosition) -> RemoteState {
     RemoteState {
@@ -664,5 +715,38 @@ mod tests {
         let r = remote_weapon(w).unwrap();
         assert_eq!((r.kind, r.alternate), (RemoteWeaponKind::Bomb, true));
         assert!(remote_weapon(WeaponInfo::default()).is_none());
+    }
+
+    /// After a long frame (entering an arena took 1.1 s here, 85 ticks behind with
+    /// 25 already due), all of it is caught up at once instead of a tick in ten.
+    #[test]
+    fn a_clock_left_behind_catches_up_at_once() {
+        assert_eq!(clock_step(85, 25, 0), ClockStep::Run(60));
+        assert_eq!(clock_step(85, 85, 0), ClockStep::Keep, "already due");
+        assert_eq!(clock_step(11, 0, 0), ClockStep::Run(11));
+    }
+
+    /// A small difference is nudged a tick at a time, no more than one in ten, so
+    /// the clock's own wobble never shows; ahead is always held back that way.
+    #[test]
+    fn a_small_difference_is_nudged() {
+        assert_eq!(clock_step(10, 0, 10), ClockStep::Nudge);
+        assert_eq!(clock_step(10, 0, 9), ClockStep::Keep);
+        assert_eq!(
+            clock_step(2, 0, 50),
+            ClockStep::Keep,
+            "within the dead band"
+        );
+        assert_eq!(clock_step(-50, 0, 10), ClockStep::Hold);
+        assert_eq!(clock_step(-50, 0, 3), ClockStep::Keep);
+    }
+
+    /// Too far out either way, the clock is moved.
+    #[test]
+    fn a_clock_far_out_jumps() {
+        assert_eq!(clock_step(201, 0, 0), ClockStep::Jump);
+        assert_eq!(clock_step(201, 201, 0), ClockStep::Jump, "even if due");
+        assert_eq!(clock_step(-201, 0, 0), ClockStep::Jump);
+        assert_eq!(clock_step(200, 0, 0), ClockStep::Run(200));
     }
 }
