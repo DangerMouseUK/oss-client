@@ -1225,6 +1225,17 @@ impl Session {
         // no login goes, the caller is told which field, and the connection is
         // closed. The log names the field and never the character -- one of
         // the password's would otherwise sit in a log file.
+        // No empty password, ever, whoever asked: a zone counts one as a wrong
+        // try towards its lock-out. One beginning with NUL is empty to a zone,
+        // which reads the field as a C string.
+        if self.cfg.password.is_empty() || self.cfg.password.starts_with('\0') {
+            log::warn!("login not sent: the password is empty");
+            self.events.push_back(SessionEvent::LoginNotSent {
+                message: "Enter your password",
+            });
+            self.conn.disconnect();
+            return;
+        }
         let (name, password) = match (
             windows_1252::encode(&self.cfg.name),
             windows_1252::encode(&self.cfg.password),
@@ -1314,6 +1325,15 @@ impl Session {
                 self.login_text = (!text.is_empty()).then_some(text);
             }
             S2CPacket::LoginResponse(r) => {
+                // Once the zone has let the login in, the matter is settled: a
+                // later answer -- a refusal above all -- is not acted on.
+                if self.admitted_with.is_some() {
+                    log::warn!(
+                        "a login answer (code {:#04x}) after the login was let in: ignored",
+                        r.code
+                    );
+                    return;
+                }
                 self.news_checksum = r.news_checksum;
                 let zone_text = self.login_text.take();
                 // [`login_code::NO_SCORES`] is a *success*: the zone let you in, but its
@@ -4159,6 +4179,92 @@ mod tests {
     /// A name or password with a character no zone can receive is not sent:
     /// no login goes out, the caller is told, the connection is closed, and no
     /// log line holds the character -- nor any of the password.
+    /// The session never sends a login with an empty password, nor one that
+    /// begins with NUL -- empty to a zone, which reads the field as a C string.
+    /// Whoever asked for it, the bot included: no login goes, the caller is
+    /// told, and the connection is closed.
+    #[test]
+    fn an_empty_password_is_never_sent() {
+        for password in ["", "\0secret"] {
+            let cfg = SessionConfig {
+                name: "Ace".into(),
+                password: password.into(),
+                ..Default::default()
+            };
+            let mut s = Session::new(cfg, 0, 1);
+            let ((), lines) = logged(|| s.send_login());
+            assert!(
+                c2s::Login::decode(&s.buf.clone()).is_err(),
+                "{password:?}: no login went out"
+            );
+            assert!(
+                s.events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::LoginNotSent { .. })),
+                "{password:?}: the caller is told"
+            );
+            assert!(lines.iter().all(|(_, l)| !l.contains("secret")));
+        }
+    }
+
+    /// Once the zone has let the login in, a second login answer -- a refusal
+    /// above all -- is not acted on.
+    #[test]
+    fn a_login_answer_after_admission_is_ignored() {
+        let mut ok = [0u8; 36];
+        ok[0] = s2c::kind::LOGIN_RESPONSE;
+        ok[1] = login_code::OK;
+        let mut bad = ok;
+        bad[1] = login_code::BAD_PASSWORD;
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.handle_packet(0, &ok);
+        s.handle_packet(0, &bad);
+        assert_eq!(s.admitted_with(), Some(login_code::OK));
+        assert!(
+            !s.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::LoginFailed { .. })),
+            "the second answer is ignored"
+        );
+    }
+
+    /// The bytes on the wire, public form: a normal login and a registration
+    /// carry the same name and password fields, one Windows-1252 byte a
+    /// character, at most 31 then NUL, the rest of the field zero.
+    #[test]
+    fn the_wire_bytes_for_a_login_and_a_registration() {
+        let cases: Vec<(String, Vec<u8>)> = vec![
+            ("pw".into(), b"pw".to_vec()),
+            (" sp ace ".into(), b" sp ace ".to_vec()),
+            ("pre*zone".into(), b"pre*zone".to_vec()),
+            ("\u{a3}\u{e9}\u{20ac}".into(), vec![0xA3, 0xE9, 0x80]),
+            ("a".repeat(31), vec![b'a'; 31]),
+            ("b".repeat(32), vec![b'b'; 31]),
+            ("c".repeat(33), vec![b'c'; 31]),
+            ("d".repeat(64), vec![b'd'; 31]),
+        ];
+        for (password, want) in cases {
+            for register in [false, true] {
+                let cfg = SessionConfig {
+                    name: "Zo\u{eb}".into(),
+                    password: password.clone(),
+                    ..Default::default()
+                };
+                let mut s = Session::new(cfg, 0, 1);
+                s.new_user_sent = register;
+                s.send_login();
+                let login = c2s::Login::decode(&s.buf.clone()).expect("a login went out");
+                assert_eq!(login.flags, u8::from(register));
+                let mut field = [0u8; 32];
+                field[..want.len()].copy_from_slice(&want);
+                assert_eq!(login.password.0, field, "{password:?} register={register}");
+                let mut name = [0u8; 32];
+                name[..3].copy_from_slice(&[b'Z', b'o', 0xEB]);
+                assert_eq!(login.name.0, name);
+            }
+        }
+    }
+
     #[test]
     fn an_unsendable_login_is_not_sent_and_its_characters_never_logged() {
         for (name, password, field) in [
@@ -4214,6 +4320,7 @@ mod tests {
     #[test]
     fn the_redirect_id_goes_out_in_the_login() {
         let cfg = SessionConfig {
+            password: "pw".into(),
             redirect_id: 0x0102_0304,
             ..Default::default()
         };

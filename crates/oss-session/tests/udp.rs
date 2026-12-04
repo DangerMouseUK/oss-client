@@ -27,6 +27,7 @@ fn two_clients_see_each_other_over_udp() {
             let d = UdpDriver::connect(&addr).unwrap();
             let cfg = SessionConfig {
                 name: name.to_string(),
+                password: "pw-for-tests".into(),
                 ship: i as u8,
                 ..Default::default()
             };

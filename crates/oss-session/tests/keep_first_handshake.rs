@@ -203,6 +203,7 @@ fn the_driver_steps_down_from_a_fresh_port_and_is_heard() {
     );
     let cfg = SessionConfig {
         name: "stepper".into(),
+        password: "pw-for-tests".into(),
         ..Default::default()
     };
     let mut session = Session::with_handshake(cfg, driver.now_ms(), Box::new(hs));
@@ -251,6 +252,7 @@ fn the_automatic_order_gets_past_a_lenient_zone_that_keeps_its_first_handshake()
     .expect("the built-ins build");
     let cfg = SessionConfig {
         name: "automatic".into(),
+        password: "pw-for-tests".into(),
         ..Default::default()
     };
     let mut session = Session::with_negotiation(cfg, driver.now_ms(), hs);

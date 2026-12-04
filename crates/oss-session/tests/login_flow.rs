@@ -378,6 +378,7 @@ fn new_user_says_yes_by_itself_but_only_when_asked() {
     let mut now = 1_000u64;
     let mut server = vie_server();
     let cfg = SessionConfig {
+        password: "pw".into(),
         name: "newbie".into(),
         new_user: true,
         want_lvz: true,
@@ -407,6 +408,7 @@ fn new_user_says_yes_by_itself_but_only_when_asked() {
     // And a known name is never asked to be created.
     let mut client = Session::new(
         SessionConfig {
+            password: "pw".into(),
             name: "known".into(),
             new_user: true,
             want_lvz: true,
@@ -434,6 +436,7 @@ fn a_second_unknown_name_answer_is_a_refusal_not_a_loop() {
     let mut now = 1_000u64;
     let mut server = vie_server();
     let cfg = SessionConfig {
+        password: "pw".into(),
         name: "newbie".into(),
         new_user: true,
         ..Default::default()
@@ -466,6 +469,7 @@ fn a_zone_that_asks_for_the_form_gets_it_before_the_arena() {
     let mut now = 1_000u64;
     let mut server = vie_server();
     let cfg = SessionConfig {
+        password: "pw".into(),
         name: "newbie".into(),
         want_lvz: true,
         ..Default::default()
@@ -541,6 +545,7 @@ fn a_form_with_only_an_email_sends_the_rest_as_not_given() {
     let mut now = 1_000u64;
     let mut server = vie_server();
     let cfg = SessionConfig {
+        password: "pw".into(),
         want_lvz: true,
         ..Default::default()
     };
@@ -593,6 +598,7 @@ fn disconnecting_at_the_form_sends_nothing_more() {
     let mut now = 1_000u64;
     let mut server = vie_server();
     let cfg = SessionConfig {
+        password: "pw".into(),
         want_lvz: true,
         ..Default::default()
     };
@@ -631,6 +637,7 @@ fn skipping_the_form_or_not_being_asked_sends_none() {
         let mut now = 1_000u64;
         let mut server = vie_server();
         let cfg = SessionConfig {
+            password: "pw".into(),
             want_lvz: true,
             ..Default::default()
         };
@@ -1015,7 +1022,11 @@ fn rejected_login_is_reported() {
     let mut now = 0u64;
     let mut server = Server::new(Config::server());
     server.add_acceptor(Box::new(VieAcceptor::default()));
-    let mut client = Session::new(SessionConfig::default(), now, 1);
+    let cfg = SessionConfig {
+        password: "wrong-pw".into(),
+        ..Default::default()
+    };
+    let mut client = Session::new(cfg, now, 1);
     let mut failed = None;
     for _ in 0..500 {
         now += 10;
