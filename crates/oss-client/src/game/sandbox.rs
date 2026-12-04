@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, arena_world, clock_step, own_position, remote_age, remote_state, remote_weapon,
-    report_tick,
+    ClockStep, arena_world, catch_up_continues, clock_step, own_position, remote_age, remote_state,
+    remote_weapon, report_tick,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -153,6 +153,8 @@ pub struct Sandbox {
     pub(super) radar_line: String,
     /// World tick of the last clock correction (online).
     slew_tick: u32,
+    /// The log has said this machine can't run the simulation at full speed.
+    said_slow: bool,
     brick_count: usize,
     last: Instant,
     acc: Duration,
@@ -428,6 +430,7 @@ impl Sandbox {
             screen_refs: [(0.0, 0.0); 12],
             radar_line: String::new(),
             slew_tick: 0,
+            said_slow: false,
             brick_count: 0,
             last: Instant::now(),
             acc: Duration::ZERO,
@@ -844,13 +847,19 @@ impl Sandbox {
     /// With no `input` the ticks are a catch-up after a stall and run with no keys
     /// down: nothing the player held meanwhile happened, and a held fire key
     /// would otherwise send a shot a tick for the whole stall at once. The keys
-    /// pressed this frame are left for the ticks that follow.
+    /// pressed this frame are left for the ticks that follow. A catch-up also
+    /// stops at its time budget ([`catch_up_continues`]), so a machine too slow to
+    /// keep pace keeps short frames and carries the rest over.
     fn run_ticks(&mut self, input: Option<&InputState>, edges: &mut Vec<Action>, max: u32) -> u32 {
         // A catch-up leaves one tick for the frame's own pass, which takes the
         // keys pressed this frame; with none left they were lost.
         let floor = if input.is_some() { TICK } else { TICK * 2 };
+        let started = Instant::now();
         let mut ticks = 0;
-        while self.acc >= floor && ticks < max {
+        while self.acc >= floor
+            && ticks < max
+            && (input.is_some() || catch_up_continues(ticks, started.elapsed()))
+        {
             let mut ship_input = if let Some(input) = input.filter(|_| !self.spectating) {
                 let mut i = input.ship_input(edges);
                 if !self.chat.input.is_empty() {
@@ -918,6 +927,13 @@ impl Sandbox {
             }
             self.acc -= TICK;
             ticks += 1;
+        }
+        // A catch-up its time budget stopped: once, say why the game will lag.
+        if input.is_none() && self.acc >= TICK * 2 && !self.said_slow {
+            self.said_slow = true;
+            log::warn!(
+                "this machine can't run the game's 100 ticks a second while catching up;                  the rest carries over, and the clock moves if it falls 2 s behind"
+            );
         }
         ticks
     }

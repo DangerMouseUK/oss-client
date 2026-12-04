@@ -16,6 +16,18 @@ pub const CLOCK_CATCH_UP: i32 = 10;
 /// Out by more than this many ticks either way, the game clock is moved instead.
 pub const CLOCK_JUMP: u32 = 200;
 
+/// Most of a frame a catch-up may take. A machine that runs the simulation fast
+/// enough does a whole catch-up well inside it; one that can't keep pace would
+/// otherwise spend each frame catching up on the last, fall further behind, and
+/// move the clock every few frames. Stopped here, the rest carries over to the
+/// next frame and frames stay short.
+pub const CATCH_UP_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a catch-up may run another tick, having run `ran` of them in `spent`.
+pub fn catch_up_continues(ran: u32, spent: std::time::Duration) -> bool {
+    ran < CLOCK_JUMP && spent < CATCH_UP_BUDGET
+}
+
 /// What the game clock does, each frame, to keep to the server's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockStep {
@@ -748,5 +760,122 @@ mod tests {
         assert_eq!(clock_step(201, 201, 0), ClockStep::Jump, "even if due");
         assert_eq!(clock_step(-201, 0, 0), ClockStep::Jump);
         assert_eq!(clock_step(200, 0, 0), ClockStep::Run(200));
+    }
+
+    /// The game's frame loop as `Sandbox::update` runs it, with a simulated
+    /// machine: each tick costs `tick_ms` and each frame `frame_ms` more. One
+    /// stall of 1.1 s at 5 s. Returns when the clock was moved, the longest
+    /// frame, and how far behind the world ended.
+    fn machine(tick_ms: f64, frame_ms: f64, budget: bool) -> (Vec<f64>, f64, i32) {
+        const TICK_MS: f64 = 10.0;
+        const MAX_TICKS_PER_FRAME: u32 = 25;
+        let (mut wall, mut tick, mut acc, mut slew) = (0.0f64, 0u32, 0.0f64, 0u32);
+        let (mut jumps, mut longest, mut last_frame) = (Vec::new(), 0.0f64, frame_ms);
+        let mut stalled = false;
+        while wall < 60_000.0 {
+            let mut dt = last_frame;
+            if !stalled && wall >= 5_000.0 {
+                stalled = true;
+                dt += 1_100.0;
+            }
+            wall += dt;
+            let target = (wall / TICK_MS) as u32;
+            acc += dt.min(250.0);
+            let pending = (acc / TICK_MS) as i32;
+            let behind = target.wrapping_sub(tick) as i32;
+            let mut ran = 0u32;
+            match clock_step(behind, pending, tick.wrapping_sub(slew)) {
+                ClockStep::Keep => {}
+                ClockStep::Run(n) => {
+                    acc += n as f64 * TICK_MS;
+                    // The catch-up, before the network is read; one tick left
+                    // for the frame's own pass.
+                    let mut spent = 0.0;
+                    while acc >= 2.0 * TICK_MS
+                        && (if budget {
+                            catch_up_continues(
+                                ran,
+                                std::time::Duration::from_secs_f64(spent / 1000.0),
+                            )
+                        } else {
+                            ran < CLOCK_JUMP
+                        })
+                    {
+                        acc -= TICK_MS;
+                        tick += 1;
+                        ran += 1;
+                        spent += tick_ms;
+                    }
+                }
+                ClockStep::Nudge => {
+                    slew = tick;
+                    acc += TICK_MS;
+                }
+                ClockStep::Hold => {
+                    slew = tick;
+                    acc = (acc - TICK_MS).max(0.0);
+                }
+                ClockStep::Jump => {
+                    jumps.push(wall);
+                    tick = target;
+                    acc = 0.0;
+                }
+            }
+            let mut normal = 0;
+            while acc >= TICK_MS && normal < MAX_TICKS_PER_FRAME {
+                acc -= TICK_MS;
+                tick += 1;
+                normal += 1;
+            }
+            last_frame = frame_ms + (ran + normal) as f64 * tick_ms;
+            longest = longest.max(last_frame);
+        }
+        (
+            jumps,
+            longest,
+            ((wall / TICK_MS) as u32).wrapping_sub(tick) as i32,
+        )
+    }
+
+    /// A machine that runs the simulation easily catches a stall up at once and
+    /// never moves the clock.
+    #[test]
+    fn a_fast_machine_catches_a_stall_up_at_once() {
+        let (jumps, longest, behind) = machine(0.2, 5.0, true);
+        assert!(jumps.is_empty(), "{jumps:?}");
+        assert!(longest < 60.0, "longest frame {longest} ms");
+        assert!(behind.abs() <= 3, "{behind} behind at the end");
+    }
+
+    /// A slow machine that can just keep pace (8 ms a tick) works a stall off
+    /// without moving the clock, in frames no longer than the budget allows.
+    #[test]
+    fn a_slow_machine_that_keeps_pace_never_jumps() {
+        let (jumps, longest, behind) = machine(8.0, 5.0, true);
+        assert!(jumps.is_empty(), "{jumps:?}");
+        assert!(
+            longest <= 100.0 + 8.0 + 25.0 * 8.0 + 5.0,
+            "longest frame {longest} ms"
+        );
+        assert!(behind.abs() <= 3, "{behind} behind at the end");
+    }
+
+    /// A machine that can't keep pace (12 ms a tick) falls behind whatever is
+    /// done, so the clock has to move now and then (here every 11 s or so); but
+    /// its frames stay short, where catching up without a limit made them two
+    /// seconds long.
+    #[test]
+    fn a_machine_that_cant_keep_pace_keeps_short_frames() {
+        let (jumps, longest, _) = machine(12.0, 5.0, true);
+        let gaps: Vec<f64> = jumps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().all(|g| *g >= 5_000.0),
+            "jumps {} apart",
+            gaps.iter().fold(f64::MAX, |a, b| a.min(*b))
+        );
+        assert!(
+            longest <= 100.0 + 12.0 + 25.0 * 12.0 + 5.0,
+            "longest frame {longest} ms"
+        );
     }
 }
