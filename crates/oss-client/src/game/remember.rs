@@ -216,17 +216,6 @@ impl Recall {
     /// One frame's worth: notices a new name or zone, asks once it has stopped
     /// changing, and fills the box when there is a saved password for it.
     pub fn tick(&mut self, login: &mut Login, store: &Arc<dyn PasswordStore>, now: Instant) {
-        // The player has just unticked Remember, which deletes the saved
-        // password: neither the copy held here nor an answer still on its way
-        // may bring it back.
-        if let Some(gone) = login.forgetting() {
-            if self.found.as_ref().is_some_and(|(w, _)| w == gone) {
-                self.found = None;
-            }
-            if self.pending.as_ref().is_some_and(|(w, _)| w == gone) {
-                self.pending = None;
-            }
-        }
         self.follow(login);
 
         if let Some((asked_for, rx)) = &self.pending {
@@ -301,6 +290,21 @@ impl Recall {
             let _ = tx.send(found);
         });
         self.pending = Some((who, rx));
+    }
+
+    /// The player has unticked Remember for `who`, and its saved password is
+    /// being deleted: neither the copy held here nor an answer still on its way
+    /// may bring it back, and the store is not asked about it again. (Were it
+    /// asked again after a move to another name or zone and back, the delete,
+    /// queued first on the store's one thread, would already have happened.)
+    pub fn forgot(&mut self, who: &str) {
+        if self.found.as_ref().is_some_and(|(w, _)| w == who) {
+            self.found = None;
+        }
+        if self.pending.as_ref().is_some_and(|(w, _)| w == who) {
+            self.pending = None;
+        }
+        self.asked = Some(who.to_string());
     }
 
     /// Takes a saved password back out of the box when the form no longer
@@ -390,10 +394,14 @@ pub enum IfNone {
 /// store answering -- the store is asked off the drawing thread, after the name
 /// and zone have stood still for a moment -- connected with an empty password
 /// although one was saved for that very name and zone, and the zone refused it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Hold {
     pub until: Instant,
     pub if_none: IfNone,
+    /// The name and zone the Play was made for. A Play waiting for one
+    /// account's saved password does not go to another: if they change, the
+    /// Play is dropped and the player presses it again.
+    pub account: Option<String>,
 }
 
 /// What a held Play does this frame.
@@ -408,14 +416,23 @@ impl Hold {
     /// Whether this frame's keys or click take the form back from a waiting
     /// Play: any key going down, or a click. The OS repeating a key still held
     /// is not one, or a held Enter would cancel its own Play.
+    ///
+    /// A repeat that types or deletes does take it back: it changes the box
+    /// the Play would send.
     pub fn interrupted(clicked: bool, strokes: &[Stroke]) -> bool {
-        clicked || strokes.iter().any(|s| !s.repeat)
+        clicked
+            || strokes.iter().any(|s| {
+                !s.repeat
+                    || s.text.is_some_and(|c| !c.is_control())
+                    || s.key == Some(winit::keyboard::KeyCode::Backspace)
+            })
     }
 
-    pub fn new(now: Instant, if_none: IfNone) -> Self {
+    pub fn new(now: Instant, if_none: IfNone, account: Option<String>) -> Self {
         Self {
             until: now + HOLD_LIMIT,
             if_none,
+            account,
         }
     }
 
@@ -594,10 +611,10 @@ mod tests {
             "Play with an empty box before the store has answered is held"
         );
         for if_none in [IfNone::Play, IfNone::Stay] {
-            let hold = Hold::new(start, if_none);
+            let hold = Hold::new(start, if_none, None);
             assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Wait);
         }
-        let hold = Hold::new(start, IfNone::Stay);
+        let hold = Hold::new(start, IfNone::Stay, None);
         tick_until(&mut recall, &mut l, &store, |l| !l.password.is_empty());
         assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Play);
         assert_eq!(l.password, SECRET, "and plays with the saved password");
@@ -629,8 +646,8 @@ mod tests {
             !Hold::needed(&l, &recall, &vault),
             "nothing left to wait for"
         );
-        let play = Hold::new(start, IfNone::Play);
-        let stay = Hold::new(start, IfNone::Stay);
+        let play = Hold::new(start, IfNone::Play, None);
+        let stay = Hold::new(start, IfNone::Stay, None);
         assert_eq!(play.verdict(&l, &recall, &vault, start), Verdict::Play);
         assert_eq!(stay.verdict(&l, &recall, &vault, start), Verdict::Stay);
     }
@@ -644,11 +661,11 @@ mod tests {
         let now = Instant::now();
         assert!(!Hold::needed(&l, &recall, &Vault::None));
         assert_eq!(
-            Hold::new(now, IfNone::Stay).verdict(&l, &recall, &Vault::None, now),
+            Hold::new(now, IfNone::Stay, None).verdict(&l, &recall, &Vault::None, now),
             Verdict::Stay
         );
         assert_eq!(
-            Hold::new(now, IfNone::Play).verdict(&l, &recall, &Vault::None, now),
+            Hold::new(now, IfNone::Play, None).verdict(&l, &recall, &Vault::None, now),
             Verdict::Play
         );
     }
@@ -662,7 +679,7 @@ mod tests {
         let recall = Recall::default();
         let start = Instant::now();
         assert!(Hold::needed(&l, &recall, &vault));
-        let hold = Hold::new(start, IfNone::Play);
+        let hold = Hold::new(start, IfNone::Play, None);
         assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Wait);
         assert_eq!(
             hold.verdict(&l, &recall, &vault, start + HOLD_LIMIT),
@@ -682,6 +699,14 @@ mod tests {
         assert!(!Hold::interrupted(
             false,
             &[Stroke::press(KeyCode::Enter).repeated(true)]
+        ));
+        assert!(Hold::interrupted(
+            false,
+            &[Stroke::press(KeyCode::KeyX).typing('x').repeated(true)]
+        ));
+        assert!(Hold::interrupted(
+            false,
+            &[Stroke::press(KeyCode::Backspace).repeated(true)]
         ));
         assert!(!Hold::interrupted(false, &[]));
     }

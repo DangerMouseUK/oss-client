@@ -634,8 +634,10 @@ impl ApplicationHandler for App {
                     crate::game::remember::Hold::new(
                         std::time::Instant::now(),
                         crate::game::remember::IfNone::Stay,
+                        login.account(),
                     )
                 });
+                let held_for_command_line = hold.is_some();
                 Screen::Login(Box::new(LoginScreen {
                     login,
                     art,
@@ -644,7 +646,7 @@ impl ApplicationHandler for App {
                     spots: Spots::default(),
                     recall: Default::default(),
                     hold,
-                    held_for_command_line: hold.is_some(),
+                    held_for_command_line,
                 }))
             }
         };
@@ -1896,9 +1898,6 @@ fn form_frame(
     login.set_vault(vault.store().is_some());
     if let Some(store) = vault.store() {
         recall.tick(login, &store, now);
-        if let Some(who) = login.take_forget() {
-            remember::forget(&store, who);
-        }
     }
     // The list owns Up/Down and the rest of its keys while it has the focus.
     // Whichever row they walk to fills in the Zone field; a key that only
@@ -1970,6 +1969,16 @@ fn form_frame(
         *held_for_command_line = false;
         login.error = None;
     }
+    // A Play waiting for one name and zone's saved password does not go to
+    // another: a key the OS repeats can walk the zone list without taking the
+    // Play back, and the Play would otherwise go to the zone walked to, with
+    // that zone's password or with none.
+    if hold.as_ref().is_some_and(|h| h.account != login.account()) {
+        log::info!("the name or zone changed while Play waited: Play is dropped");
+        *hold = None;
+        *held_for_command_line = false;
+        login.error = None;
+    }
     // A password filled in for one zone never goes to another: the zone
     // may have changed in this very frame, after the store's last look.
     // Play is then made again from the form as it now stands.
@@ -1980,20 +1989,18 @@ fn form_frame(
     // looking up a saved password for this name and zone: wait for it.
     if matches!(choice, Some(Choice::Connect(_))) && remember::Hold::needed(login, recall, vault) {
         log::info!("Play waits for the password store to look up a saved password");
-        *hold = Some(remember::Hold::new(now, remember::IfNone::Play));
+        *hold = Some(remember::Hold::new(
+            now,
+            remember::IfNone::Play,
+            login.account(),
+        ));
         *held_for_command_line = false;
         login.error = Some("Looking for a saved password...".into());
         choice = None;
     }
     let mut from_command_line = false;
-    // A waiting Play is not taken back by a key the OS repeats, and such a
-    // key can walk the zone list in the very frame the store fills the box:
-    // a saved password must not then go to the zone walked to.
-    if hold.is_some() {
-        recall.follow(login);
-    }
     if choice.is_none()
-        && let Some(waiting) = *hold
+        && let Some(waiting) = hold.clone()
     {
         match waiting.verdict(login, recall, vault, now) {
             remember::Verdict::Wait => {}
@@ -2018,6 +2025,16 @@ fn form_frame(
             }
         }
     }
+    // Unticking Remember deletes the saved password. Done last in the frame,
+    // whatever else it chose -- a Play in the same frame included, after which
+    // this screen would not run again -- and before the store can next be
+    // asked, so a lookup can never be queued ahead of the delete.
+    if let Some(who) = login.take_forget() {
+        recall.forgot(&who);
+        if let Some(store) = vault.store() {
+            remember::forget(&store, who);
+        }
+    }
     (choice, from_command_line)
 }
 
@@ -2039,10 +2056,14 @@ fn typed_text<'a>(
     input: &InputState,
 ) -> &'a str {
     let held = |k| input.held(k);
+    // Right Alt counts on Windows only: there AltGr is reported as Ctrl and
+    // Alt together, held down when the window gains focus with it down, and
+    // without it a held AltGr would look like Ctrl alone. On Linux Right Alt
+    // is usually AltGr itself and must not count as Alt.
     key_text(
         text,
         modifiers.control_key() || input.ctrl(),
-        modifiers.alt_key() || held(KeyCode::AltLeft),
+        modifiers.alt_key() || held(KeyCode::AltLeft) || (cfg!(windows) && held(KeyCode::AltRight)),
         modifiers.super_key() || held(KeyCode::SuperLeft) || held(KeyCode::SuperRight),
     )
 }
@@ -2746,13 +2767,45 @@ mod saved_password_on_the_form {
         let mut ctrl = InputState::new(Bindings::default());
         ctrl.key(KeyCode::ControlLeft, true);
         assert_eq!(typed_text("v", ModifiersState::empty(), &ctrl), "");
+
+        // Alt, from either source; and Right Alt alone, which is AltGr on
+        // Linux and plain Alt on Windows.
+        let alt = typed_text("v", ModifiersState::ALT, &none);
+        let mut left_alt = InputState::new(Bindings::default());
+        left_alt.key(KeyCode::AltLeft, true);
+        let held_left = typed_text("v", ModifiersState::empty(), &left_alt);
+        let mut right_alt = InputState::new(Bindings::default());
+        right_alt.key(KeyCode::AltRight, true);
+        let held_right = typed_text("v", ModifiersState::empty(), &right_alt);
+        if cfg!(target_os = "macos") {
+            assert_eq!((alt, held_left), ("v", "v"), "Option types");
+        } else {
+            assert_eq!((alt, held_left), ("", ""), "Alt+V is a shortcut");
+        }
+        if cfg!(windows) {
+            assert_eq!(held_right, "", "Right Alt alone is Alt on Windows");
+        } else {
+            assert_eq!(held_right, "v", "Right Alt alone is AltGr on Linux");
+        }
+
+        // Windows, AltGr already down when the window gained focus: the
+        // window reports it as left Ctrl and right Alt held, and no modifiers.
+        let mut altgr = InputState::new(Bindings::default());
+        altgr.key(KeyCode::ControlLeft, true);
+        altgr.key(KeyCode::AltRight, true);
+        let euro = typed_text("\u{20ac}", ModifiersState::empty(), &altgr);
+        if cfg!(windows) {
+            assert_eq!(euro, "\u{20ac}", "AltGr types");
+        }
     }
 
     /// A Play waiting for the store, a key the OS repeats walking the zone
     /// list, and the store answering for the old zone, all in one frame: the
-    /// old zone's saved password does not go to the new one.
+    /// Play is dropped. Nothing goes to the new zone -- not the old zone's
+    /// password, not the new zone's, not an empty one -- until Play is pressed
+    /// again.
     #[test]
-    fn a_waiting_play_never_takes_a_password_to_another_zone() {
+    fn a_waiting_play_is_dropped_when_the_zone_changes() {
         let gated = Arc::new(Gated::default());
         let _opens = OpensOnDrop(gated.clone());
         gated
@@ -2771,9 +2824,15 @@ mod saved_password_on_the_form {
         gated.open();
         std::thread::sleep(Duration::from_millis(100));
         let walked = f.frame(&[Stroke::press(KeyCode::ArrowDown).repeated(true)]);
-        assert!(walked.is_none(), "not with zone A's password");
+        assert!(walked.is_none());
         assert_eq!(f.login.server, B);
-        assert_eq!(f.play(&[]), (B.into(), SAVED_B.into()));
+        assert!(f.hold.is_none(), "the Play is dropped");
+        f.wait_frames(60);
+        assert_eq!(
+            f.play(&[enter()]),
+            (B.into(), SAVED_B.into()),
+            "pressed again"
+        );
     }
 
     /// Unticking Remember while the store is still answering: the answer, when
@@ -2798,6 +2857,81 @@ mod saved_password_on_the_form {
         f.wait_frames(60);
         assert!(f.login.password.is_empty(), "not filled");
         assert!(!f.login.remember, "not ticked again");
+    }
+
+    /// Unticking in the frame just before the store would first be asked: the
+    /// delete is queued first, the store is not asked, and nothing comes back.
+    #[test]
+    fn unticking_just_before_the_first_lookup_is_final() {
+        let (mut f, mem) = Form::with_both();
+        f.login.remember = true;
+        f.idle(384);
+        assert!(!f.recall.looking(), "not asked yet");
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember);
+        f.wait_frames(60);
+        assert!(f.login.password.is_empty(), "not filled");
+        assert!(!f.login.remember, "not ticked again");
+        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+    }
+
+    /// Unticking and pressing Play in the same frame still deletes the saved
+    /// password, though the screen does not run again once Play has gone.
+    #[test]
+    fn unticking_and_playing_in_one_frame_deletes() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.login.focus_on(Field::Remember);
+        let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
+        assert!(matches!(choice, Some(Choice::Connect(_))));
+        let start = Instant::now();
+        while mem.load(&account("Pilot", A)).expect("read").is_some()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+    }
+
+    /// A key the OS repeats that types a letter takes back a waiting Play, as
+    /// a fresh key does: the letter is not sent as the password.
+    #[test]
+    fn a_repeated_letter_takes_back_a_waiting_play() {
+        let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.idle(600);
+        assert!(f.frame(&[enter()]).is_none(), "Play waits for the store");
+        assert!(f.frame(&[key('x').repeated(true)]).is_none());
+        assert!(f.hold.is_none(), "taken back");
+        gated.open();
+        f.wait_frames(60);
+        assert_eq!(f.login.password, "x", "typed, and not sent");
+    }
+
+    /// The command line's Play with no password, and nothing saved: the form
+    /// stays, the cursor goes to the password box, and nothing is sent.
+    #[test]
+    fn the_command_lines_play_stays_when_nothing_is_saved() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem.clone());
+        f.login.focus_on(Field::Name);
+        f.hold = Some(remember::Hold::new(
+            f.now,
+            remember::IfNone::Stay,
+            f.login.account(),
+        ));
+        f.held = true;
+        f.wait_frames(60);
+        assert!(f.hold.is_none(), "answered");
+        assert!(!f.held);
+        assert_eq!(f.login.focused(), Field::Password);
+        assert!(f.login.password.is_empty(), "nothing sent, nothing filled");
     }
 
     /// A box the player empties is filled again only once it has stood empty,

@@ -457,12 +457,6 @@ impl Login {
             .then(|| oss_credstore::account(&self.name, &self.server))
     }
 
-    /// The account the player has just unticked, while the screen has not yet
-    /// taken it: the store's copy of that password must not come back.
-    pub fn forgetting(&self) -> Option<&str> {
-        self.forget.as_deref()
-    }
-
     /// The form coming back after a login made from it: refused or cancelled
     /// (`got_in` false), or the player leaving the game (`got_in` true).
     ///
