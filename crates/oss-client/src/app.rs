@@ -328,6 +328,10 @@ struct App {
     /// The zone address the window title names now, so the title changes only
     /// when the connection moves to another zone.
     titled: Option<String>,
+    /// The modifier keys as the window last reported them. It reports them on
+    /// gaining focus too, so a key already down then is known, which the
+    /// client's own table of held keys cannot know.
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 /// The window's title while connected: the zone's name from the zone list when
@@ -420,6 +424,7 @@ Put the game graphics in assets/classic beside the program, or point --assets-di
         vault: crate::game::remember::Vault::probe(),
         zone_names: Vec::new(),
         titled: None,
+        modifiers: winit::keyboard::ModifiersState::empty(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
@@ -483,7 +488,7 @@ impl App {
             }
         };
         login.error = None;
-        login.came_back(true);
+        let recall = back_on_the_form(&mut login, true);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
         run.screen = Screen::Login(Box::new(LoginScreen {
             login,
@@ -491,7 +496,7 @@ impl App {
             atlas,
             browser: crate::game::zones::ZoneBrowser::open(&self.options.directories),
             spots: Spots::default(),
-            recall: Default::default(),
+            recall,
             hold: None,
             held_for_command_line: false,
         }));
@@ -673,6 +678,7 @@ impl ApplicationHandler for App {
                     run.renderer.resize(size.width, size.height);
                 }
             }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => self.input.clear(),
             WindowEvent::Focused(true) => {
                 if let Some(Running {
@@ -704,12 +710,10 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
-                let held = |k| self.input.held(k);
-                let text = key_text(
+                let text = typed_text(
                     event.text.as_deref().unwrap_or(""),
-                    self.input.ctrl(),
-                    held(KeyCode::AltLeft) || held(KeyCode::AltRight),
-                    held(KeyCode::SuperLeft) || held(KeyCode::SuperRight),
+                    self.modifiers,
+                    &self.input,
                 );
                 self.input.window_key(
                     code,
@@ -1085,7 +1089,7 @@ impl App {
                         login.error = err.or(give_up);
                         // Did not get in: a saved password offered for this
                         // name and zone is not offered again on this form.
-                        login.came_back(false);
+                        let recall = back_on_the_form(&mut login, false);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -1094,7 +1098,7 @@ impl App {
                                 &self.options.directories,
                             ),
                             spots: Spots::default(),
-                            recall: Default::default(),
+                            recall,
                             hold: None,
                             held_for_command_line: false,
                         }));
@@ -1944,7 +1948,12 @@ fn form_frame(
         // The four that are choices rather than changes go through the
         // same door the keys do, so neither can do something the other
         // cannot.
-        Some(Spot::Play) => login.play(),
+        // Keys that came in the same frame as the click go in first: the
+        // last letter typed before clicking is part of the password.
+        Some(Spot::Play) => {
+            let _ = login.input(strokes, shift);
+            login.play()
+        }
         Some(Spot::Quit) => Some(Choice::Quit),
         Some(Spot::Options) => Some(Choice::Options),
         Some(Spot::Sandbox) => Some(Choice::Sandbox),
@@ -1977,6 +1986,12 @@ fn form_frame(
         choice = None;
     }
     let mut from_command_line = false;
+    // A waiting Play is not taken back by a key the OS repeats, and such a
+    // key can walk the zone list in the very frame the store fills the box:
+    // a saved password must not then go to the zone walked to.
+    if hold.is_some() {
+        recall.follow(login);
+    }
     if choice.is_none()
         && let Some(waiting) = *hold
     {
@@ -2006,18 +2021,52 @@ fn form_frame(
     (choice, from_command_line)
 }
 
-/// The text a key typed, or none while Ctrl or the logo key (Command on a
-/// Mac) is held.
+/// The form comes back after a login made from it: what it carries is
+/// brought up to date ([`Login::came_back`]), and the screen's link to the
+/// password store starts afresh. Both places the form comes back go through
+/// here.
+fn back_on_the_form(login: &mut Login, got_in: bool) -> remember::Recall {
+    login.came_back(got_in);
+    remember::Recall::default()
+}
+
+/// The text a key typed, from what the window reported and the modifier keys
+/// down: the window's own report, which it also makes on gaining focus, and
+/// the keys this client saw go down.
+fn typed_text<'a>(
+    text: &'a str,
+    modifiers: winit::keyboard::ModifiersState,
+    input: &InputState,
+) -> &'a str {
+    let held = |k| input.held(k);
+    key_text(
+        text,
+        modifiers.control_key() || input.ctrl(),
+        modifiers.alt_key() || held(KeyCode::AltLeft),
+        modifiers.super_key() || held(KeyCode::SuperLeft) || held(KeyCode::SuperRight),
+    )
+}
+
+/// The text a key typed, or none for a shortcut.
 ///
-/// The window reports the plain letter for a shortcut: Ctrl+V on Linux, and
-/// Ctrl+V or Command+V on a Mac, arrive as "v". A shortcut is not typing, and
-/// a "v" put into the password box would replace or add to the password.
-/// Windows reports AltGr as Ctrl and Alt together, and AltGr does type (the
-/// euro sign, and much else on many layouts), so there Ctrl with Alt still
-/// types.
+/// The window reports the plain letter for a shortcut: Ctrl+V on Linux, Ctrl+V
+/// or Command+V on a Mac, and Alt with a letter on Windows and Linux, arrive
+/// as the letter. A shortcut is not typing, and a "v" put into the password
+/// box would replace or add to the password. So no text while Ctrl or the logo
+/// key is held, nor while Alt is held on Windows and Linux.
+///
+/// Except where the modifier is how a character is typed: Windows reports
+/// AltGr as Ctrl and Alt together, and AltGr types (the euro sign, and much
+/// else on many layouts); a Mac's Option, which it reports as Alt, types too.
+/// Linux's AltGr is not reported as Alt, so it types whatever this says.
 fn key_text(text: &str, ctrl: bool, alt: bool, logo: bool) -> &str {
     let altgr = cfg!(windows) && ctrl && alt;
-    if logo || (ctrl && !altgr) { "" } else { text }
+    let option = cfg!(target_os = "macos") && alt && !ctrl;
+    if logo || (ctrl && !altgr) || (alt && !altgr && !option) {
+        ""
+    } else {
+        text
+    }
 }
 
 /// `known_servers.txt` beside the settings file, for OpenSec keys.
@@ -2275,6 +2324,16 @@ mod saved_password_on_the_form {
         }
     }
 
+    /// Opens a gated store when the test ends, passing or failing: the store's
+    /// one thread serves every test, and a gate left shut would hold up the rest.
+    struct OpensOnDrop(Arc<Gated>);
+
+    impl Drop for OpensOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
     impl PasswordStore for Gated {
         fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
             self.inner.save(who, password)
@@ -2406,6 +2465,15 @@ mod saved_password_on_the_form {
 
         /// One frame, 16 ms of the screen's time.
         fn frame(&mut self, strokes: &[Stroke]) -> Option<Choice> {
+            self.frame_with(strokes, None)
+        }
+
+        /// One frame with a click on `spot`, and any keys that came with it.
+        fn click(&mut self, spot: Spot, strokes: &[Stroke]) -> Option<Choice> {
+            self.frame_with(strokes, Some(spot))
+        }
+
+        fn frame_with(&mut self, strokes: &[Stroke], pointed: Option<Spot>) -> Option<Choice> {
             self.now += Duration::from_millis(16);
             let (choice, _) = form_frame(
                 FormParts {
@@ -2419,12 +2487,19 @@ mod saved_password_on_the_form {
                 FormInput {
                     strokes,
                     shift: false,
-                    clicked: false,
-                    pointed: None,
+                    clicked: pointed.is_some(),
+                    pointed,
                     now: self.now,
                 },
             );
             choice
+        }
+
+        /// Frames with no keys, each with a moment for the store's thread.
+        fn wait_frames(&mut self, n: usize) {
+            for _ in 0..n {
+                assert!(self.frame_and_wait(&[]).is_none(), "nothing was pressed");
+            }
         }
 
         /// A frame, then a moment for the store's thread, which answers on
@@ -2497,8 +2572,7 @@ mod saved_password_on_the_form {
 
         /// The form back after that login, as the app rebuilds it.
         fn back(&mut self, got_in: bool) {
-            self.login.came_back(got_in);
-            self.recall = Recall::default();
+            self.recall = back_on_the_form(&mut self.login, got_in);
             self.hold = None;
         }
     }
@@ -2572,6 +2646,7 @@ mod saved_password_on_the_form {
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
 
         let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
             .save(&account("Pilot", A), SAVED)
@@ -2644,16 +2719,148 @@ mod saved_password_on_the_form {
         assert_eq!(key_text("v", false, false, true), "", "Command+V");
         assert_eq!(key_text("v", false, false, false), "v");
         assert_eq!(key_text("V", false, false, false), "V", "Shift types");
-        assert_eq!(
-            key_text("@", false, true, false),
-            "@",
-            "Alt types (Option on a Mac)"
-        );
+        let alt = key_text("v", false, true, false);
+        if cfg!(target_os = "macos") {
+            assert_eq!(alt, "v", "Option types on a Mac");
+        } else {
+            assert_eq!(alt, "", "Alt+V is a shortcut on Windows and Linux");
+        }
         let altgr = key_text("\u{20ac}", true, true, false);
         if cfg!(windows) {
             assert_eq!(altgr, "\u{20ac}", "AltGr types on Windows");
         } else {
             assert_eq!(altgr, "", "Ctrl+Alt is a shortcut elsewhere");
+        }
+    }
+
+    /// The rule is fed from the window's own report of the modifiers, which
+    /// it also makes on gaining focus, and from the keys seen going down.
+    #[test]
+    fn a_shortcut_types_nothing_from_either_source() {
+        use crate::game::input::Bindings;
+        use winit::keyboard::ModifiersState;
+        let none = InputState::new(Bindings::default());
+        assert_eq!(typed_text("v", ModifiersState::empty(), &none), "v");
+        assert_eq!(typed_text("v", ModifiersState::CONTROL, &none), "");
+        assert_eq!(typed_text("v", ModifiersState::SUPER, &none), "");
+        let mut ctrl = InputState::new(Bindings::default());
+        ctrl.key(KeyCode::ControlLeft, true);
+        assert_eq!(typed_text("v", ModifiersState::empty(), &ctrl), "");
+    }
+
+    /// A Play waiting for the store, a key the OS repeats walking the zone
+    /// list, and the store answering for the old zone, all in one frame: the
+    /// old zone's saved password does not go to the new one.
+    #[test]
+    fn a_waiting_play_never_takes_a_password_to_another_zone() {
+        let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        gated
+            .inner
+            .save(&account("Pilot", B), SAVED_B)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.idle(600);
+        assert!(f.recall.looking());
+        assert!(f.frame(&[enter()]).is_none(), "Play waits for the store");
+        f.login.focus_zones();
+        gated.open();
+        std::thread::sleep(Duration::from_millis(100));
+        let walked = f.frame(&[Stroke::press(KeyCode::ArrowDown).repeated(true)]);
+        assert!(walked.is_none(), "not with zone A's password");
+        assert_eq!(f.login.server, B);
+        assert_eq!(f.play(&[]), (B.into(), SAVED_B.into()));
+    }
+
+    /// Unticking Remember while the store is still answering: the answer, when
+    /// it comes, does not put the deleted password back or tick the box again.
+    #[test]
+    fn unticking_while_the_store_answers_is_final() {
+        let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.login.remember = true;
+        f.idle(600);
+        assert!(f.recall.looking());
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember);
+        f.frame(&[]);
+        gated.open();
+        f.wait_frames(60);
+        assert!(f.login.password.is_empty(), "not filled");
+        assert!(!f.login.remember, "not ticked again");
+    }
+
+    /// A box the player empties is filled again only once it has stood empty,
+    /// with no key going in, for a moment.
+    #[test]
+    fn an_emptied_box_is_refilled_only_after_a_pause() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("q");
+        f.frame(&[backspace()]);
+        f.idle(200);
+        assert!(f.login.password.is_empty(), "not straight away");
+        f.idle(400);
+        assert_eq!(f.login.password, SAVED);
+    }
+
+    /// A key takes back a waiting Play: the store answering afterwards does
+    /// not send what was typed in the meantime.
+    #[test]
+    fn a_key_takes_back_a_waiting_play() {
+        let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.idle(600);
+        assert!(f.frame(&[enter()]).is_none(), "Play waits for the store");
+        f.type_text("x");
+        gated.open();
+        f.wait_frames(60);
+        assert_eq!(f.login.password, "x", "typed, and not sent");
+    }
+
+    /// Clicks: a letter typed in the frame of a click on Play is sent with the
+    /// rest, and a zone clicked in the list gets its own saved password, not
+    /// the one in the box.
+    #[test]
+    fn clicks_on_play_and_on_a_zone() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("ab");
+        let choice = f.click(Spot::Play, &[key('c')]);
+        match choice {
+            Some(Choice::Connect(o)) => assert_eq!(o.password, "abc"),
+            _ => panic!("Play should connect"),
+        }
+
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert!(f.click(Spot::Zone(1), &[]).is_none());
+        assert_eq!(f.login.server, B);
+        let mut choice = f.click(Spot::Play, &[]);
+        let start = Instant::now();
+        while choice.is_none() && start.elapsed() < Duration::from_secs(5) {
+            choice = f.frame_and_wait(&[]);
+        }
+        match choice {
+            Some(Choice::Connect(o)) => {
+                assert_eq!((o.server.as_str(), o.password.as_str()), (B, SAVED_B));
+            }
+            _ => panic!("Play should connect"),
         }
     }
 
@@ -2663,6 +2870,7 @@ mod saved_password_on_the_form {
     #[test]
     fn the_store_answering_mid_edit_changes_nothing_typed() {
         let gated = Arc::new(Gated::default());
+        let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
             .save(&account("Pilot", A), SAVED)

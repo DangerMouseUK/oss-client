@@ -217,11 +217,15 @@ impl Recall {
     /// changing, and fills the box when there is a saved password for it.
     pub fn tick(&mut self, login: &mut Login, store: &Arc<dyn PasswordStore>, now: Instant) {
         // The player has just unticked Remember, which deletes the saved
-        // password: the copy held here must not bring it back.
-        if let Some(gone) = login.forgetting()
-            && self.found.as_ref().is_some_and(|(w, _)| w == gone)
-        {
-            self.found = None;
+        // password: neither the copy held here nor an answer still on its way
+        // may bring it back.
+        if let Some(gone) = login.forgetting() {
+            if self.found.as_ref().is_some_and(|(w, _)| w == gone) {
+                self.found = None;
+            }
+            if self.pending.as_ref().is_some_and(|(w, _)| w == gone) {
+                self.pending = None;
+            }
         }
         self.follow(login);
 
