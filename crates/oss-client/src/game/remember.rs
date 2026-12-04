@@ -278,6 +278,7 @@ impl Recall {
                 login.password = password.clone();
                 login.remember = true;
                 login.recalled = Some(who.clone());
+                login.saved_in_box = true;
                 login.offered = Some(who.clone());
                 login.remember_for = Some(who);
             }
@@ -338,6 +339,7 @@ impl Recall {
             Some(filled) if who.as_ref() != Some(filled) => {
                 login.password.clear();
                 login.recalled = None;
+                login.saved_in_box = false;
                 true
             }
             _ => false,

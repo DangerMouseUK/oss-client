@@ -211,6 +211,15 @@ fn session_config(
     if opts.password.is_empty() {
         return Err("Enter your password".into());
     }
+    // One Windows-1252 byte a character, as the original client sends them;
+    // a character with none is refused, never sent as something else.
+    for (text, what) in [(&opts.name, "name"), (&opts.password, "password")] {
+        if let Err(c) = oss_session::windows_1252::encode(text) {
+            return Err(format!(
+                "The {what} has a character a zone cannot receive: {c}"
+            ));
+        }
+    }
     Ok(SessionConfig {
         name: opts.name.clone(),
         password: opts.password.clone(),
@@ -936,6 +945,14 @@ mod tests {
         let cfg = super::session_config(&opts, (800, 600), &supplied, 0).expect("a password");
         assert!(!cfg.new_user, "--new-user asks first, like everything else");
         assert_eq!(cfg.password, "pw-for-tests");
+
+        // A character with no Windows-1252 byte is refused, not sent as '?'.
+        let mut opts = options();
+        opts.password = "pw\u{142}".into();
+        assert!(super::session_config(&opts, (800, 600), &supplied, 0).is_err());
+        let mut opts = options();
+        opts.name = "\u{418}\u{432}\u{430}\u{43d}".into();
+        assert!(super::session_config(&opts, (800, 600), &supplied, 0).is_err());
     }
 
     fn options() -> ServerOptions {

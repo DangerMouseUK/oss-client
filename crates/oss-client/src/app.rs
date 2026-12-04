@@ -1148,6 +1148,7 @@ impl App {
             // the same billing network, so the account is the same one.
             if let Some(login) = &conn.login
                 && let Some(store) = self.vault.store()
+                && password_was_checked(conn.net.session.admitted_with())
             {
                 crate::game::remember::settle(&store, login);
             }
@@ -2113,6 +2114,14 @@ fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall 
     remember::Recall::default()
 }
 
+/// Whether the zone checked the password when it let the login in. A zone
+/// whose billing server is down lets players in with "no scores kept" (0x0D)
+/// without checking anything, so a mistyped password would get in -- and must
+/// not be saved over a good one.
+fn password_was_checked(admitted: Option<u8>) -> bool {
+    admitted != Some(oss_proto::s2c::login_code::NO_SCORES)
+}
+
 /// Keeps `modifiers` as the window reports them.
 fn note_modifiers(modifiers: &mut winit::keyboard::ModifiersState, event: &WindowEvent) {
     if let WindowEvent::ModifiersChanged(m) = event {
@@ -2783,14 +2792,14 @@ mod saved_password_on_the_form {
     /// replaces it, one Backspace empties the box, and it stays empty.
     #[test]
     fn a_refused_saved_password_is_not_offered_again() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, _) = Form::with_both();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
         f.type_text("x");
         assert_eq!(f.login.password, "x");
 
-        let (mut f, _) = Form::new_with(mem);
+        let (mut f, _) = Form::with_both();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
@@ -2799,6 +2808,106 @@ mod saved_password_on_the_form {
         f.idle(2000);
         assert!(f.login.password.is_empty(), "and it stays empty");
         assert_eq!(f.recall.answer_for(&f.login), Some(false));
+    }
+
+    /// The saved password sent untouched and refused as wrong is deleted from
+    /// the store: the zone has just proved it wrong. One the player typed over
+    /// is not touched: the saved one was never tried.
+    #[test]
+    fn a_saved_password_refused_as_wrong_is_deleted_only_if_it_was_sent() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        f.frame(&[]);
+        let start = Instant::now();
+        while mem.load(&account("Pilot", A)).expect("read").is_some()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read"),
+            None,
+            "deleted"
+        );
+        assert_eq!(
+            mem.load(&account("Pilot", B)).expect("read").as_deref(),
+            Some(SAVED_B),
+            "only that one"
+        );
+
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.type_text("Typed1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Typed1".into()));
+        f.back(WRONG);
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "typed over: the saved one stays"
+        );
+
+        // Back from a timeout with it untouched, then refused as wrong on the
+        // next try: still the saved password, still deleted.
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(None);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        f.frame(&[]);
+        let start = Instant::now();
+        while mem.load(&account("Pilot", A)).expect("read").is_some()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+    }
+
+    /// The password box stops at 31 characters, all the original client
+    /// sends; and a character with no Windows-1252 byte, in the password or
+    /// the name, is refused on the form, never sent.
+    #[test]
+    fn the_password_box_holds_what_a_zone_can_receive() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem.clone());
+        f.idle(1000);
+        f.type_text(&"a".repeat(40));
+        assert_eq!(f.login.password.chars().count(), 31, "stops at 31");
+
+        let mut f = Form::new(mem.clone());
+        f.idle(1000);
+        f.type_text("pw\u{142}");
+        assert!(f.frame(&[enter()]).is_none(), "not sent");
+        assert!(
+            f.login
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains('\u{142}')),
+            "{:?}",
+            f.login.error
+        );
+        assert_eq!(f.login.focused(), Field::Password);
+
+        let mut f = Form::new(mem);
+        f.login.name = "\u{418}\u{432}\u{430}\u{43d}".into();
+        f.idle(1000);
+        f.type_text("pw");
+        assert!(f.frame(&[enter()]).is_none(), "not sent");
+        assert_eq!(f.login.focused(), Field::Name);
+    }
+
+    /// Let in with "no scores kept" -- billing down, nothing checked -- the
+    /// password is not saved; let in with anything else, it is.
+    #[test]
+    fn a_login_let_in_unchecked_is_not_saved() {
+        use oss_proto::s2c::login_code;
+        assert!(!password_was_checked(Some(login_code::NO_SCORES)));
+        assert!(password_was_checked(Some(login_code::OK)));
+        assert!(password_was_checked(Some(login_code::SPEC_ONLY)));
     }
 
     /// A login made with the saved password that timed out, was cancelled,
@@ -3481,12 +3590,5 @@ mod saved_password_on_the_form {
         f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
         f.idle(1000);
         assert!(f.login.remember, "the player's own tick stays");
-    }
-
-    impl Form {
-        /// A form over a store a test has already filled.
-        fn new_with(mem: Arc<MemoryStore>) -> (Self, Arc<MemoryStore>) {
-            (Self::new(mem.clone()), mem)
-        }
     }
 }

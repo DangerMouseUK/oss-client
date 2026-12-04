@@ -121,6 +121,68 @@ impl fmt::Debug for RegistrationForm {
     }
 }
 
+/// Text as the original clients put it on the wire: Windows-1252, one byte a
+/// character.
+///
+/// **Windows-1252 on every system, deliberately.** The original Continuum
+/// client sends the Windows system code page, so it and this client agree only
+/// on Western-European Windows; a player on, say, Cyrillic Windows with a
+/// non-Latin name would see the two differ. One fixed code page means one
+/// account behaves the same on every machine this client runs on, and it is
+/// what a zone's billing server sees from nearly every player on SSC.
+pub mod windows_1252 {
+    /// The byte for `c`, where Windows-1252 has one.
+    pub fn byte(c: char) -> Option<u8> {
+        let u = u32::from(c);
+        match u {
+            0x00..=0x7F | 0xA0..=0xFF => u8::try_from(u).ok(),
+            _ => Some(match c {
+                '\u{20AC}' => 0x80,
+                '\u{201A}' => 0x82,
+                '\u{0192}' => 0x83,
+                '\u{201E}' => 0x84,
+                '\u{2026}' => 0x85,
+                '\u{2020}' => 0x86,
+                '\u{2021}' => 0x87,
+                '\u{02C6}' => 0x88,
+                '\u{2030}' => 0x89,
+                '\u{0160}' => 0x8A,
+                '\u{2039}' => 0x8B,
+                '\u{0152}' => 0x8C,
+                '\u{017D}' => 0x8E,
+                '\u{2018}' => 0x91,
+                '\u{2019}' => 0x92,
+                '\u{201C}' => 0x93,
+                '\u{201D}' => 0x94,
+                '\u{2022}' => 0x95,
+                '\u{2013}' => 0x96,
+                '\u{2014}' => 0x97,
+                '\u{02DC}' => 0x98,
+                '\u{2122}' => 0x99,
+                '\u{0161}' => 0x9A,
+                '\u{203A}' => 0x9B,
+                '\u{0153}' => 0x9C,
+                '\u{017E}' => 0x9E,
+                '\u{0178}' => 0x9F,
+                _ => return None,
+            }),
+        }
+    }
+
+    /// `text` in Windows-1252, or the first character it has no byte for.
+    pub fn encode(text: &str) -> Result<Vec<u8>, char> {
+        text.chars().map(|c| byte(c).ok_or(c)).collect()
+    }
+
+    /// `text` in Windows-1252, with `?` for a character it has no byte for.
+    pub fn encode_lossy(text: &str) -> Vec<u8> {
+        encode(text).unwrap_or_else(|c| {
+            log::error!("a character with no Windows-1252 byte ({c:?}) goes as '?'");
+            text.chars().map(|c| byte(c).unwrap_or(b'?')).collect()
+        })
+    }
+}
+
 /// Who to log in as and where to go.
 ///
 /// `Debug` is written out rather than derived so the password cannot be printed.
@@ -627,6 +689,8 @@ const MAX_BAD_MAP_DOWNLOADS: u8 = 2;
 const MAX_BAD_FILE_DOWNLOADS: u8 = 2;
 
 pub struct Session {
+    /// The code the zone let the login in with, once it has.
+    admitted_with: Option<u8>,
     conn: Connection,
     cfg: SessionConfig,
     /// The zone's address and our own bound port, for the login's tail.
@@ -778,6 +842,7 @@ impl Session {
             replay_clock: None,
             last_data_ms: now_ms,
             new_user_sent: false,
+            admitted_with: None,
             awaiting_new_user: false,
             awaiting_registration: false,
             mechanism: None,
@@ -1022,6 +1087,14 @@ impl Session {
     }
 
     /// Whether [`SessionEvent::NewUserRequired`] is waiting for an answer.
+    /// The code the zone let the login in with, once it has: `OK`, or another
+    /// admitting code such as [`login_code::NO_SCORES`], which a zone sends when
+    /// its billing server is down -- it let the player in without checking the
+    /// password.
+    pub fn admitted_with(&self) -> Option<u8> {
+        self.admitted_with
+    }
+
     pub fn new_user_offered(&self) -> bool {
         self.awaiting_new_user
     }
@@ -1138,11 +1211,21 @@ impl Session {
                 self.conn.cipher_name().unwrap_or("?")
             );
         }
+        // The name and password as the original client sends them: one
+        // Windows-1252 byte a character (see [`windows_1252`]), copied into the
+        // 32-byte field bounded by it -- at most 31 bytes, then NUL, so a zone
+        // reading the field as a C string reads what was sent. A character with
+        // no Windows-1252 byte never gets here from the client, which refuses it
+        // first; one that does goes as `?`, and says so in the log.
+        let name = windows_1252::encode_lossy(&self.cfg.name);
+        let password = windows_1252::encode_lossy(&self.cfg.password);
+        let bounded =
+            |bytes: &[u8]| -> FixedStr<32> { FixedStr::new(&bytes[..bytes.len().min(31)]) };
         let login = Login {
             kind: form.kind,
             flags: u8::from(self.new_user_sent),
-            name: FixedStr::new(self.cfg.name.as_bytes()),
-            password: FixedStr::new(self.cfg.password.as_bytes()),
+            name: bounded(&name),
+            password: bounded(&password),
             machine_id: self.cfg.machine_id,
             connect_type: 4,
             timezone_bias: self.cfg.timezone_bias,
@@ -1236,6 +1319,7 @@ impl Session {
                     return;
                 }
                 if let Some(form) = login_admits(r.code, r.demo_data, self.cfg.name.is_empty()) {
+                    self.admitted_with = Some(r.code);
                     self.events.push_back(SessionEvent::LoggedIn);
                     let notice = match r.code {
                         login_code::NO_SCORES => Some("Scores are not available in this zone."),
@@ -3925,6 +4009,58 @@ mod tests {
         // Nowhere to go: no event, and the session is not hung up.
         assert!(run(&redirect([0; 4], 5000, -1, "")).is_empty());
         assert!(run(&redirect(ip, 0, -1, "")).is_empty());
+    }
+
+    /// The name and password go as the original client sends them: one
+    /// Windows-1252 byte a character, at most 31 bytes, then NUL.
+    #[test]
+    fn the_login_goes_in_windows_1252_bounded_as_the_original() {
+        let long = format!("\u{a3}{}", "a".repeat(40));
+        let cfg = SessionConfig {
+            name: "Zo\u{eb}".into(),
+            password: long,
+            ..Default::default()
+        };
+        let mut s = Session::new(cfg, 0, 1);
+        s.send_login();
+        let login = c2s::Login::decode(&s.buf.clone()).expect("a login went out");
+        assert_eq!(
+            login.name.0[..4],
+            [b'Z', b'o', 0xEB, 0],
+            "one byte for the e"
+        );
+        assert_eq!(login.password.0[0], 0xA3, "one byte for the pound sign");
+        assert!(login.password.0[1..31].iter().all(|&b| b == b'a'));
+        assert_eq!(login.password.0[31], 0, "31 bytes, then NUL");
+    }
+
+    #[test]
+    fn windows_1252_one_byte_a_character_or_refused() {
+        use super::windows_1252::encode;
+        assert_eq!(encode("abc"), Ok(b"abc".to_vec()));
+        assert_eq!(encode("\u{a3}\u{e9}\u{ff}"), Ok(vec![0xA3, 0xE9, 0xFF]));
+        assert_eq!(
+            encode("\u{20ac}\u{2019}\u{178}"),
+            Ok(vec![0x80, 0x92, 0x9F])
+        );
+        assert_eq!(encode("a\u{142}b"), Err('\u{142}'), "Polish l is not in it");
+        assert_eq!(encode("\u{430}"), Err('\u{430}'), "nor Cyrillic");
+        assert_eq!(encode("\u{81}"), Err('\u{81}'), "nor a C1 control");
+    }
+
+    /// The code the zone let the login in with is kept: "no scores" (billing
+    /// down) means the password was never checked.
+    #[test]
+    fn the_admitting_code_is_kept() {
+        for code in [login_code::OK, login_code::NO_SCORES] {
+            let mut response = [0u8; 36];
+            response[0] = s2c::kind::LOGIN_RESPONSE;
+            response[1] = code;
+            let mut s = Session::new(SessionConfig::default(), 0, 1);
+            assert_eq!(s.admitted_with(), None);
+            s.handle_packet(0, &response);
+            assert_eq!(s.admitted_with(), Some(code));
+        }
     }
 
     /// The login id a redirect hands over goes out in the next login.

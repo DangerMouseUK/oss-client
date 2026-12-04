@@ -29,6 +29,9 @@ use oss_session::{MAX_NAME, SPECTATOR, name_refusal};
 
 pub const FILE_NAME: &str = "login.ini";
 const MAX_FIELD: usize = 64;
+/// The password box stops where the original client's password ends: it sends
+/// at most 31 characters, one byte each, so a 32nd would never reach a zone.
+const MAX_PASSWORD: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -132,6 +135,12 @@ pub struct Login {
     /// from the last login. When the name or zone changes away from it the
     /// tick goes, once; a tick the player sets is the player's.
     pub remember_for: Option<String>,
+    /// The box holds exactly the saved password the store put there for
+    /// [`Login::recalled`]'s account, untouched. A wrong-password refusal of
+    /// that password deletes it from the store: the zone has just proved it
+    /// wrong -- changed in another client, say -- and kept, it would be offered
+    /// again, one Enter from another wrong try.
+    pub saved_in_box: bool,
     /// How many keys have gone into the password box, Backspace included, so
     /// the store can tell a box the player is working in from one left empty.
     pub edits: u64,
@@ -168,6 +177,7 @@ impl fmt::Debug for Login {
             .field("offered", &self.offered)
             .field("closed", &self.closed)
             .field("remember_for", &self.remember_for)
+            .field("saved_in_box", &self.saved_in_box)
             .field("edits", &self.edits)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -197,6 +207,7 @@ impl Default for Login {
             offered: None,
             closed: Vec::new(),
             remember_for: None,
+            saved_in_box: false,
             edits: 0,
             vault: false,
             forget: None,
@@ -466,7 +477,8 @@ impl Login {
     /// password can never go again unchanged, a second strike towards the
     /// zone's lock-out. If the store had offered the saved password for that
     /// account, the account is also closed to the store on this form, so
-    /// emptying the box does not bring it back. A timeout, a cancel or a lost
+    /// emptying the box does not bring it back; and if what was refused was
+    /// that saved password itself, untouched, it is deleted from the store. A timeout, a cancel or a lost
     /// connection says nothing about the password: what was sent comes back
     /// in the box like a saved one -- the first key replaces it, and it goes
     /// if the name or zone changes -- and the saved password is offered again.
@@ -480,6 +492,11 @@ impl Login {
                 && !self.closed.contains(who)
             {
                 self.closed.push(who.clone());
+            }
+            if std::mem::take(&mut self.saved_in_box)
+                && let Some(who) = &who
+            {
+                self.forget = Some(who.clone());
             }
             self.password.clear();
             self.recalled = None;
@@ -534,16 +551,17 @@ impl Login {
             // the stroke before this one may have moved the focus.
             let on_list = self.focused() == Field::Zones;
             // The name box stops where SubSpace 1.34's does.
-            let max = if self.focused() == Field::Name {
-                MAX_NAME
-            } else {
-                MAX_FIELD
+            let max = match self.focused() {
+                Field::Name => MAX_NAME,
+                Field::Password => MAX_PASSWORD,
+                _ => MAX_FIELD,
             };
             let editing = self.focused() == Field::Password
                 && (stroke.text.is_some_and(|c| !c.is_control())
                     || stroke.key == Some(KeyCode::Backspace));
             if editing {
                 self.edits = self.edits.wrapping_add(1);
+                self.saved_in_box = false;
                 if self.recalled.take().is_some() {
                     self.password.clear();
                     if stroke.key == Some(KeyCode::Backspace) {
@@ -659,6 +677,23 @@ impl Login {
             self.error = Some(why.into());
             self.focus_on(Field::Name);
             return None;
+        }
+        // Name and password go one Windows-1252 byte a character, as the
+        // original client sends them: a character with no such byte is refused
+        // here, never sent as something else.
+        for (field, what) in [(Field::Name, "name"), (Field::Password, "password")] {
+            let text = if field == Field::Name {
+                self.name.trim()
+            } else {
+                self.password.as_str()
+            };
+            if let Err(c) = oss_session::windows_1252::encode(text) {
+                self.error = Some(format!(
+                    "The {what} has a character a zone cannot receive: {c}"
+                ));
+                self.focus_on(field);
+                return None;
+            }
         }
         self.error = None;
         // The five fields this form owns, over everything else the command line
