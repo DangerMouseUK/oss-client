@@ -255,6 +255,8 @@ struct Connecting {
     /// A question the zone has asked, drawn over the progress lines while it
     /// waits for an answer.
     prompt: Option<Prompt>,
+    /// Enter held back for a moment after the question appears.
+    guard: EnterGuard,
 }
 
 struct LoginScreen {
@@ -278,6 +280,8 @@ struct LoginScreen {
     /// The held Play was the command line's rather than the player's: the
     /// form is not saved as the player's last choice when it goes through.
     held_for_command_line: bool,
+    /// Enter held back for a moment after the form appears.
+    guard: EnterGuard,
 }
 
 enum Screen {
@@ -431,6 +435,8 @@ Put the game graphics in assets/classic beside the program, or point --assets-di
         modifiers: winit::keyboard::ModifiersState::empty(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    // A delete asked for in the last frame, say, is not lost with the program.
+    remember::finish_pending(std::time::Duration::from_secs(2));
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -504,6 +510,7 @@ impl App {
             hold: None,
             held_for_command_line: false,
             drawn_zones: Vec::new(),
+            guard: EnterGuard::new(std::time::Instant::now(), enter_held(&self.input)),
         }));
         run.window.set_title("Open SubSpace");
         self.titled = None;
@@ -597,6 +604,7 @@ impl ApplicationHandler for App {
                     atlas,
                     login: None,
                     prompt: None,
+                    guard: EnterGuard::default(),
                 }))
             }
             Mode::Replay(path) => {
@@ -614,6 +622,7 @@ impl ApplicationHandler for App {
                     atlas,
                     login: None,
                     prompt: None,
+                    guard: EnterGuard::default(),
                 }))
             }
             Mode::Login(z) => {
@@ -653,6 +662,7 @@ impl ApplicationHandler for App {
                     hold,
                     held_for_command_line,
                     drawn_zones: Vec::new(),
+                    guard: EnterGuard::new(std::time::Instant::now(), enter_held(&self.input)),
                 }))
             }
         };
@@ -875,7 +885,12 @@ impl App {
                     };
                     let repeat = k.what == ScriptedEdge::Repeat;
                     if !repeat {
-                        log::info!("--press: {:?}", k.key);
+                        let into_password = matches!(
+                            self.running.as_ref().map(|r| &r.screen),
+                            Some(Screen::Login(ls))
+                                if ls.login.focused() == crate::game::login::Field::Password
+                        );
+                        log::info!("{}", pressed_line(k.key, into_password));
                     }
                     let mut s = Stroke::press(k.key).repeated(repeat);
                     if let Some(c) = typed {
@@ -944,6 +959,7 @@ impl App {
                     browser: &mut ls.browser,
                     hold: &mut ls.hold,
                     held_for_command_line: &mut ls.held_for_command_line,
+                    guard: &mut ls.guard,
                 },
                 &self.vault,
                 FormInput {
@@ -952,6 +968,7 @@ impl App {
                     clicked,
                     pointed,
                     drawn_zones: &ls.drawn_zones,
+                    enter_held: enter_held(&self.input),
                     now: std::time::Instant::now(),
                 },
             );
@@ -973,6 +990,8 @@ impl App {
                     return;
                 }
                 Some(Choice::Sandbox) => {
+                    // Kept for the way back, with what it knows of refusals.
+                    run.front_end = Some(ls.login.clone());
                     let level = crate::game::default_map::default_map();
                     let audio = audio_wanted
                         .then(|| Audio::new(&self.dir, self.options.volume))
@@ -1023,9 +1042,13 @@ impl App {
                                 atlas,
                                 login: Some(login),
                                 prompt: None,
+                                guard: EnterGuard::default(),
                             }));
                         }
-                        Err(e) => ls.login.error = Some(e),
+                        Err(e) => {
+                            ls.login.error = Some(e);
+                            ls.login.came_back(false, true);
+                        }
                     }
                 }
             }
@@ -1039,14 +1062,23 @@ impl App {
             if conn.prompt.is_none()
                 && let Some((_, said)) = &conn.net.new_account
             {
-                conn.prompt = Some(Prompt::new_account(said.as_deref()));
+                let cfg = conn.net.session.config();
+                let note = (crate::game::login::beyond_ascii(&cfg.name)
+                    || crate::game::login::beyond_ascii(&cfg.password))
+                .then_some(crate::game::login::OLDER_BUILD_HINT);
+                conn.prompt = Some(Prompt::new_account(said.as_deref(), note));
+                conn.guard = EnterGuard::new(std::time::Instant::now(), enter_held(&self.input));
             }
             // The zone let us in and asks for its registration form: the same
             // box, and the arena waits behind it.
             if conn.prompt.is_none() && conn.net.registration {
                 conn.prompt = Some(Prompt::registration());
+                conn.guard = EnterGuard::new(std::time::Instant::now(), enter_held(&self.input));
             }
             let strokes = self.input.take_strokes();
+            let strokes =
+                conn.guard
+                    .filter(&strokes, enter_held(&self.input), std::time::Instant::now());
             self.input.take_edges();
             let clicked = std::mem::take(&mut self.clicked);
             // Why the player is going back, when they are.
@@ -1106,7 +1138,11 @@ impl App {
                         login.error = err.or(give_up);
                         // Did not get in: a saved password offered for this
                         // name and zone is not offered again on this form.
-                        let recall = back_on_the_form(&mut login, net.refused);
+                        let recall = back_on_the_form_from(
+                            &mut login,
+                            net.refused_by_the_zone_picked(),
+                            net.redirected,
+                        );
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -1119,6 +1155,10 @@ impl App {
                             hold: None,
                             held_for_command_line: false,
                             drawn_zones: Vec::new(),
+                            guard: EnterGuard::new(
+                                std::time::Instant::now(),
+                                enter_held(&self.input),
+                            ),
                         }));
                     }
                     (None, Some(err)) => return self.fail(event_loop, err),
@@ -1891,6 +1931,7 @@ struct FormParts<'a> {
     browser: &'a mut crate::game::zones::ZoneBrowser,
     hold: &'a mut Option<remember::Hold>,
     held_for_command_line: &'a mut bool,
+    guard: &'a mut EnterGuard,
 }
 
 /// One frame's worth of the player, for the start-up screen.
@@ -1903,6 +1944,8 @@ struct FormInput<'a> {
     pointed: Option<Spot>,
     /// The zone rows the last frame drew, as [`LoginScreen::drawn_zones`].
     drawn_zones: &'a [(usize, String)],
+    /// Enter is down now, for [`EnterGuard`].
+    enter_held: bool,
     now: std::time::Instant,
 }
 
@@ -1923,6 +1966,7 @@ fn form_frame(
         browser,
         hold,
         held_for_command_line,
+        guard,
     } = f;
     let FormInput {
         strokes,
@@ -1930,8 +1974,10 @@ fn form_frame(
         clicked,
         pointed,
         drawn_zones,
+        enter_held,
         now,
     } = input;
+    let strokes = &guard.filter(strokes, enter_held, now)[..];
     login.set_vault(vault.store().is_some());
     // A password filled in or brought back for one name and zone leaves when
     // they change, whether or not this machine has a password store.
@@ -1939,6 +1985,9 @@ fn form_frame(
     if let Some(store) = vault.store() {
         recall.tick(login, &store, now);
     }
+    // What the player saw when they clicked or pressed Space on Remember.
+    let fresh_tick = recall.just_filled(now) && login.remember;
+    let remember_for = login.remember_for.clone();
     match pointed {
         Some(Spot::Field(field)) => {
             login.focus_on(field);
@@ -2007,6 +2056,13 @@ fn form_frame(
         Some(Spot::RefreshZones) => Some(Choice::RefreshZones),
         _ => login.input(strokes, shift),
     };
+    // A tick the store has only just set was not there when the player aimed
+    // at the box: a click or Space on it then confirms it, rather than
+    // unticking it and deleting the password it has just filled in.
+    if fresh_tick && !login.remember && login.take_forget().is_some() {
+        login.remember = true;
+        login.remember_for = remember_for;
+    }
     // A waiting Play gives way to the player's next key or click: the
     // form is theirs from then on. Without this, a character typed while
     // it waited filled the box, and the Play went off with that one
@@ -2081,7 +2137,7 @@ fn form_frame(
     // whatever emptied it, the player, a change of zone, or a store that did
     // not answer.
     if let Some(Choice::Connect(o)) = &choice
-        && o.password.is_empty()
+        && (o.password.is_empty() || o.password.starts_with('\0'))
     {
         // Could not read it: the store answered with an error, or a Play
         // that waited for it gave up with no answer at all.
@@ -2120,8 +2176,87 @@ fn form_frame(
 /// password included (SSC answers "busy" with its own words), so that proves
 /// nothing about this one; nor does any other code, a timeout or a cancel.
 fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall {
-    login.came_back(refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD));
+    login.came_back(
+        refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
+        true,
+    );
     remember::Recall::default()
+}
+
+/// As [`back_on_the_form`], for a login the connection redirected: a refusal
+/// from the server redirected to empties the box like any wrong password, but
+/// says nothing about the saved password for the zone the player picked.
+fn back_on_the_form_from(
+    login: &mut Login,
+    refused: Option<u8>,
+    redirected: bool,
+) -> remember::Recall {
+    login.came_back(
+        refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
+        !redirected,
+    );
+    remember::Recall::default()
+}
+
+/// Enter held back for a moment after a screen of the login changes: the
+/// form coming back after a refusal, a box appearing over the connecting
+/// screen. An Enter pressed for the screen before -- or still held from it --
+/// must not answer the new one: it would send the same login again, or say
+/// yes to a question not yet read.
+#[derive(Debug, Clone, Copy, Default)]
+struct EnterGuard {
+    /// Enter is held back until then.
+    until: Option<std::time::Instant>,
+    /// Enter was down when the screen changed: held back until it comes up.
+    wait_release: bool,
+}
+
+impl EnterGuard {
+    const FOR: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn new(now: std::time::Instant, enter_held: bool) -> Self {
+        Self {
+            until: Some(now + Self::FOR),
+            wait_release: enter_held,
+        }
+    }
+
+    /// This frame's strokes, without Enter while it is held back.
+    fn filter(
+        &mut self,
+        strokes: &[Stroke],
+        enter_held: bool,
+        now: std::time::Instant,
+    ) -> Vec<Stroke> {
+        if self.wait_release && !enter_held {
+            self.wait_release = false;
+        }
+        let active = self.wait_release || self.until.is_some_and(|until| now < until);
+        if !active {
+            self.until = None;
+            return strokes.to_vec();
+        }
+        strokes
+            .iter()
+            .filter(|s| !matches!(s.key, Some(KeyCode::Enter | KeyCode::NumpadEnter)))
+            .copied()
+            .collect()
+    }
+}
+
+/// Whether Enter is down now.
+fn enter_held(input: &InputState) -> bool {
+    input.held(KeyCode::Enter) || input.held(KeyCode::NumpadEnter)
+}
+
+/// The log line for a scripted key: the key, except into the password box,
+/// whose keys would spell the password.
+fn pressed_line(key: KeyCode, into_password: bool) -> String {
+    if into_password {
+        "--press: a key into the password box".into()
+    } else {
+        format!("--press: {key:?}")
+    }
 }
 
 /// The zone let the login made from `login` in, with the code `admitted`,
@@ -2136,7 +2271,15 @@ fn entered(
 ) -> Option<std::sync::mpsc::Receiver<()>> {
     login.accepted();
     match store {
-        Some(store) if password_was_checked(admitted, shown) => remember::settle(store, login),
+        Some(store) if password_was_checked(admitted, shown) => {
+            let saving = remember::settle(store, login);
+            // What is in the box is now the saved password: refused as wrong
+            // later, it is deleted like one the store had filled in.
+            if saving.is_some() {
+                login.saved_in_box = true;
+            }
+            saving
+        }
         _ => None,
     }
 }
@@ -2575,6 +2718,7 @@ mod saved_password_on_the_form {
         drawn: Option<Vec<(usize, String)>>,
         vault: Vault,
         now: Instant,
+        guard: EnterGuard,
     }
 
     impl Form {
@@ -2595,6 +2739,7 @@ mod saved_password_on_the_form {
                 drawn: None,
                 vault: Vault::Ready(store),
                 now: Instant::now(),
+                guard: EnterGuard::default(),
             }
         }
 
@@ -2630,6 +2775,7 @@ mod saved_password_on_the_form {
                     browser: &mut self.browser,
                     hold: &mut self.hold,
                     held_for_command_line: &mut self.held,
+                    guard: &mut self.guard,
                 },
                 &self.vault,
                 FormInput {
@@ -2638,6 +2784,7 @@ mod saved_password_on_the_form {
                     clicked: pointed.is_some(),
                     pointed,
                     drawn_zones: &drawn,
+                    enter_held: false,
                     now: self.now,
                 },
             );
@@ -2722,9 +2869,20 @@ mod saved_password_on_the_form {
         /// The form back after that login, as the app rebuilds it.
         /// `refused`: the code the zone refused the login with, or none when
         /// it did not refuse it (a timeout, a cancel, back from the game).
+        ///
+        /// As the app does, Enter is held back for a moment after the form
+        /// comes back; this waits that moment out, as a player reading the
+        /// form does. [`Form::back_at_once`] does not.
         fn back(&mut self, refused: Option<u8>) {
+            self.back_at_once(refused);
+            self.idle(520);
+        }
+
+        /// The form back after a login, and nothing waited for.
+        fn back_at_once(&mut self, refused: Option<u8>) {
             self.recall = back_on_the_form(&mut self.login, refused);
             self.hold = None;
+            self.guard = EnterGuard::new(self.now, false);
         }
     }
 
@@ -3071,6 +3229,8 @@ mod saved_password_on_the_form {
     fn only_space_unticks_remember() {
         let (mut f, mem) = Form::with_both();
         f.filled();
+        // Well after the store ticked it: an untick meant as one.
+        f.idle(800);
         f.login.focus_on(Field::Remember);
         f.frame(&[Stroke::press(KeyCode::ArrowLeft)]);
         f.frame(&[Stroke::press(KeyCode::ArrowRight)]);
@@ -3252,6 +3412,8 @@ mod saved_password_on_the_form {
     fn an_untick_belongs_to_the_zone_it_was_shown_for() {
         let (mut f, mem) = Form::with_both();
         f.filled();
+        // Well after the store ticked it: an untick meant as one.
+        f.idle(800);
         f.login.focus_zones();
         f.click(
             Spot::Field(Field::Remember),
@@ -3430,6 +3592,258 @@ mod saved_password_on_the_form {
             said.contains("password") && !said.contains('\u{142}'),
             "{said:?}"
         );
+    }
+
+    fn gone_from(mem: &MemoryStore, who: &str) -> bool {
+        let start = Instant::now();
+        while mem.load(who).expect("read").is_some() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        mem.load(who).expect("read").is_none()
+    }
+
+    /// A click or Space aimed at an unticked Remember, landing as the store
+    /// fills the box and ticks it -- in the same frame, or a moment after --
+    /// confirms the tick: nothing is deleted. Well after, it unticks.
+    #[test]
+    fn a_tick_the_store_has_just_set_is_confirmed_not_unticked() {
+        for space in [false, true] {
+            for wait_ms in [0u64, 300] {
+                let gated = Arc::new(Gated::default());
+                let _opens = OpensOnDrop(gated.clone());
+                gated
+                    .inner
+                    .save(&account("Pilot", A), SAVED)
+                    .expect("saved");
+                let mut f = Form::new(gated.clone());
+                if space {
+                    f.login.focus_on(Field::Remember);
+                }
+                f.idle(600);
+                assert!(f.recall.looking());
+                assert!(!f.login.remember, "what the player sees: unticked");
+                gated.open();
+                std::thread::sleep(Duration::from_millis(300));
+                if wait_ms > 0 {
+                    f.until(|l| l.remember);
+                    f.idle(wait_ms);
+                }
+                if space {
+                    f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+                } else {
+                    f.click(Spot::Field(Field::Remember), &[]);
+                }
+                assert_eq!(f.login.password, SAVED);
+                assert!(
+                    f.login.remember,
+                    "space {space}, {wait_ms} ms: still ticked"
+                );
+                f.wait_frames(20);
+                assert_eq!(
+                    gated
+                        .inner
+                        .load(&account("Pilot", A))
+                        .expect("read")
+                        .as_deref(),
+                    Some(SAVED),
+                    "nothing deleted"
+                );
+            }
+        }
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.idle(1000);
+        f.click(Spot::Field(Field::Remember), &[]);
+        assert!(!f.login.remember, "well after: unticked");
+        assert!(gone_from(&mem, &account("Pilot", A)));
+    }
+
+    /// Enter straight after the form comes back -- refused for any reason, a
+    /// lock-out included, or timed out -- sends nothing: Enter is held back for
+    /// a moment after the form changes. After that moment, it plays.
+    #[test]
+    fn enter_straight_after_the_form_comes_back_sends_nothing() {
+        use oss_proto::s2c::login_code;
+        for refused in [
+            Some(login_code::SERVER_BUSY),
+            Some(login_code::LOCKED),
+            None,
+        ] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back_at_once(refused);
+            assert!(f.frame(&[enter()]).is_none(), "{refused:?}: at once");
+            f.idle(520);
+            assert_eq!(
+                f.play(&[enter()]),
+                (A.into(), SAVED.into()),
+                "{refused:?}: later"
+            );
+        }
+        // Enter held across the change is held back until it comes up.
+        let mut guard = EnterGuard::new(Instant::now(), true);
+        let later = Instant::now() + Duration::from_secs(2);
+        assert!(
+            guard.filter(&[enter()], true, later).is_empty(),
+            "still held"
+        );
+        assert_eq!(guard.filter(&[enter()], false, later).len(), 1, "released");
+    }
+
+    /// A stray letter on the saved password, then Enter, sends the letter: the
+    /// stars visibly changed and the player pressed the keys. The saved
+    /// password is kept.
+    #[test]
+    fn a_stray_letter_then_enter_sends_the_letter() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.frame(&[key('x')]);
+        assert_eq!(f.play(&[enter()]), (A.into(), "x".into()));
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED)
+        );
+    }
+
+    /// Backspace on the saved password and Enter straight after sends
+    /// nothing, though the saved password is about to come back: it returns
+    /// where the player can see it, and they press again.
+    #[test]
+    fn enter_on_an_emptied_box_waits_for_the_player_not_the_store() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.frame(&[backspace()]);
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+        f.until(|l| l.password == SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+    }
+
+    /// A password the command line put on the form is replaced by the first
+    /// key, not added to.
+    #[test]
+    fn a_command_line_password_on_the_form_is_replaced() {
+        let mut base = Login::default().into_base();
+        base.password = "FromCli1".into();
+        base.name = "Pilot".into();
+        base.server = A.into();
+        let mut login = Login::load(None, None, Box::new(base));
+        login.set_vault(true);
+        login.focus_on(Field::Password);
+        let mut f = Form::new(Arc::new(MemoryStore::default()));
+        f.login = login;
+        f.type_text("typed");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed".into()));
+    }
+
+    /// After a connect that could not start, the password is replaced by the
+    /// first key, as after any login that came back.
+    #[test]
+    fn after_a_connect_error_retyping_replaces_the_password() {
+        let mut f = Form::new(Arc::new(MemoryStore::default()));
+        f.idle(1000);
+        f.type_text("first1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "first1".into()));
+        // As the app does when the connection cannot even start.
+        f.login.error = Some("zone-a.example:5000: no such host".into());
+        f.login.came_back(false, true);
+        f.type_text("second");
+        assert_eq!(f.play(&[enter()]), (A.into(), "second".into()));
+    }
+
+    /// A wrong-password refusal from a server the zone redirected to empties
+    /// the box, but neither deletes nor closes the picked zone's saved password.
+    #[test]
+    fn a_redirected_servers_refusal_leaves_the_picked_zones_saved_password() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.recall = back_on_the_form_from(&mut f.login, WRONG, true);
+        f.hold = None;
+        assert!(
+            f.login.password.is_empty(),
+            "emptied like any wrong password"
+        );
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "not deleted"
+        );
+        f.until(|l| l.password == SAVED);
+        assert_eq!(f.login.password, SAVED, "not closed: offered again");
+    }
+
+    /// A password typed over the saved one, let in and saved this run, then
+    /// refused as wrong later, is deleted like one the store filled in.
+    #[test]
+    fn a_password_saved_this_run_then_refused_is_deleted() {
+        use oss_proto::s2c::login_code;
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.type_text("NewOne7");
+        assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        entered(
+            &mut f.login,
+            Some(&store),
+            Some(login_code::OK),
+            Some("Pilot"),
+        )
+        .expect("saved")
+        .recv_timeout(Duration::from_secs(5))
+        .expect("saved");
+        f.back(None);
+        assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
+        f.back_at_once(WRONG);
+        f.frame(&[]);
+        assert!(gone_from(&mem, &account("Pilot", A)));
+    }
+
+    /// A name or password with a character outside plain English, refused as
+    /// wrong, is told that names made with an older build may need re-making;
+    /// a plain one is not.
+    #[test]
+    fn a_refusal_of_a_name_beyond_ascii_says_why_it_may_differ() {
+        for (password, hinted) in [("caf\u{ea}1", true), ("plain1", false)] {
+            let mut f = Form::new(Arc::new(MemoryStore::default()));
+            f.idle(1000);
+            f.type_text(password);
+            assert_eq!(f.play(&[enter()]), (A.into(), password.into()));
+            f.back(WRONG);
+            let said = f.login.error.clone().unwrap_or_default();
+            assert_eq!(said.contains("0.1.0-dev13"), hinted, "{said:?}");
+            assert!(!said.contains('\u{ea}'), "no password character: {said:?}");
+        }
+    }
+
+    /// A password beginning with NUL is empty to a zone, and is refused on the
+    /// form as an empty one is.
+    #[test]
+    fn a_password_beginning_with_nul_is_never_sent() {
+        let mut f = Form::new(Arc::new(MemoryStore::default()));
+        f.idle(1000);
+        f.login.password = "\0x".into();
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+    }
+
+    /// The new-name question carries the older-build note when asked to.
+    #[test]
+    fn the_new_name_question_can_say_why_a_name_may_differ() {
+        use crate::game::account::Prompt;
+        let plain = Prompt::new_account(None, None);
+        assert!(!plain.says(crate::game::login::OLDER_BUILD_HINT));
+        let noted = Prompt::new_account(None, Some(crate::game::login::OLDER_BUILD_HINT));
+        assert!(noted.says(crate::game::login::OLDER_BUILD_HINT));
+    }
+
+    /// The log line for a scripted key into the password box names no key.
+    #[test]
+    fn a_scripted_key_into_the_password_box_is_not_logged() {
+        assert_eq!(pressed_line(KeyCode::KeyA, false), "--press: KeyA");
+        assert!(!pressed_line(KeyCode::KeyA, true).contains("KeyA"));
     }
 
     /// Keys that do not type leave the saved password as it is: Tab away
@@ -3627,6 +4041,8 @@ mod saved_password_on_the_form {
     fn unticking_and_playing_in_one_frame_deletes() {
         let (mut f, mem) = Form::with_both();
         f.filled();
+        // Well after the store ticked it: an untick meant as one.
+        f.idle(800);
         f.login.focus_on(Field::Remember);
         let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
         assert!(matches!(choice, Some(Choice::Connect(_))));
@@ -3819,6 +4235,10 @@ mod saved_password_on_the_form {
         f.type_text("q");
         f.frame(&[backspace()]);
         assert!(f.login.password.is_empty());
+        // Enter at once sends nothing; the saved password comes back where
+        // the player can see it, and goes when they press again.
+        assert!(f.frame(&[enter()]).is_none());
+        f.until(|l| l.password == SAVED);
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
     }
 
@@ -3828,6 +4248,8 @@ mod saved_password_on_the_form {
     fn unticking_is_final() {
         let (mut f, mem) = Form::with_both();
         f.filled();
+        // Well after the store ticked it: an untick meant as one.
+        f.idle(800);
         f.login.focus_on(Field::Remember);
         f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
         assert!(!f.login.remember);

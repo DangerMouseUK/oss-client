@@ -163,6 +163,21 @@ fn in_background(
     finished
 }
 
+/// Waits, at most `within`, for every store job asked for so far to finish:
+/// before the program exits, so a delete asked for in its last frame is not
+/// lost with it.
+pub fn finish_pending(within: Duration) {
+    let (done, finished) = mpsc::channel::<()>();
+    let job: Job = Box::new(move || {
+        let _ = done.send(());
+    });
+    if let Some(Ok(tx)) = queue().map(|q| q.lock())
+        && tx.send(job).is_ok()
+    {
+        let _ = finished.recv_timeout(within);
+    }
+}
+
 /// Deletes the saved password for `who`, as unticking Remember asks.
 pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
     in_background(store, move |s| match s.forget(&who) {
@@ -216,6 +231,8 @@ pub struct Recall {
     empty_since: Option<Instant>,
     /// [`Login::edits`] as last seen, to notice a key going into the box.
     seen_edits: u64,
+    /// When the store last filled the box, and ticked Remember with it.
+    filled_at: Option<Instant>,
 }
 
 impl Recall {
@@ -283,6 +300,7 @@ impl Recall {
                 login.remember = true;
                 login.recalled = Some(who.clone());
                 login.saved_in_box = password.chars().count() <= max;
+                self.filled_at = Some(now);
                 login.offered = Some(who.clone());
                 login.remember_for = Some(who);
             }
@@ -362,10 +380,13 @@ impl Recall {
         if login.closed.contains(&who) {
             return Some(false);
         }
+        // A saved password in hand, the box emptied: it comes back once the box
+        // has stood empty a moment, and a Play in the meantime is not held to
+        // send it unseen -- the player sees it return and presses again.
         if let Some((answered, saved)) = &self.found
             && *answered == who
         {
-            return if saved.is_some() { None } else { Some(false) };
+            return Some(saved.is_some());
         }
         let answering = self.pending.as_ref().is_some_and(|(w, _)| *w == who);
         (self.asked.as_ref() == Some(&who) && !answering).then_some(false)
@@ -378,6 +399,15 @@ impl Recall {
         login
             .account()
             .is_some_and(|who| self.unreadable.as_ref() == Some(&who))
+    }
+
+    /// Whether the store filled the box, and ticked Remember, in the last
+    /// moment: a click or Space on Remember then was aimed at the box as it was
+    /// before, unticked, and must not untick -- and delete -- what the store has
+    /// just put there.
+    pub fn just_filled(&self, now: Instant) -> bool {
+        self.filled_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(750))
     }
 
     /// Whether the store is still looking something up.
@@ -730,6 +760,22 @@ mod tests {
             &[Stroke::press(KeyCode::Backspace).repeated(true)]
         ));
         assert!(!Hold::interrupted(false, &[]));
+    }
+
+    /// Waiting for the store's jobs to finish waits for one still running,
+    /// and no longer than asked.
+    #[test]
+    fn finishing_waits_for_queued_jobs() {
+        let mem = Arc::new(MemoryStore::default());
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        let who = account("Pilot", "zone.example:5000");
+        let w = who.clone();
+        in_background(&store, move |s| {
+            std::thread::sleep(Duration::from_millis(100));
+            s.save(&w, SECRET).expect("saved");
+        });
+        finish_pending(Duration::from_secs(5));
+        assert_eq!(kept(&mem, &who).as_deref(), Some(SECRET));
     }
 
     /// No store, no line: the form is the six lines it always was, and Tab never

@@ -188,6 +188,17 @@ pub struct Online {
     reach: Option<Reach>,
     /// Redirects followed since an arena was last entered.
     redirects: u8,
+    /// This connection replaced another by following a redirect: its login
+    /// answers are another server's, not the picked zone's.
+    pub redirected: bool,
+}
+
+/// What a redirect gets: see [`Online::redirect_verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectVerdict {
+    Follow,
+    Cancel(&'static str),
+    Ignore,
 }
 
 /// The session's settings for a login with `opts`.
@@ -208,7 +219,8 @@ fn session_config(
     supplied: &Supplied,
     redirect_id: u32,
 ) -> Result<SessionConfig, String> {
-    if opts.password.is_empty() {
+    // Empty, or empty to a zone, which reads the field up to its first NUL.
+    if opts.password.is_empty() || opts.password.starts_with('\0') {
         return Err("Enter your password".into());
     }
     // One Windows-1252 byte a character, as the original client sends them;
@@ -365,6 +377,7 @@ impl Online {
                 supplied: supplied.clone(),
             }),
             redirects: 0,
+            redirected: false,
         })
     }
 
@@ -407,6 +420,7 @@ impl Online {
             server: String::new(),
             reach: None,
             redirects: 0,
+            redirected: false,
         })
     }
 
@@ -466,21 +480,21 @@ impl Online {
                 // The zone has sent the player on, and the session has hung up
                 // on it: whatever else it reported goes with it. Followed once
                 // this loop is done, since following it replaces the session.
-                SessionEvent::Redirected { .. } if self.new_account.is_some() => {
-                    self.redirected_while_asking();
-                }
                 SessionEvent::LoginNotSent { message } => self.not_sent(message),
                 SessionEvent::Redirected {
                     server,
                     arena,
                     login_id,
-                } if self.may_follow_redirect() => {
-                    redirect = Some((server.clone(), arena.clone(), *login_id));
-                    break;
-                }
-                SessionEvent::Redirected { server, .. } => {
-                    self.status = format!("The zone sent the player on to {server}.");
-                }
+                } => match self.redirect_verdict() {
+                    RedirectVerdict::Follow => {
+                        redirect = Some((server.clone(), arena.clone(), *login_id));
+                        break;
+                    }
+                    RedirectVerdict::Cancel(why) => self.cancel_redirect(why),
+                    RedirectVerdict::Ignore => {
+                        self.status = format!("The zone sent the player on to {server}.");
+                    }
+                },
                 SessionEvent::Playing => self.redirects = 0,
                 SessionEvent::Connected => {
                     let cipher = self.session.cipher_name().unwrap_or("?");
@@ -687,22 +701,57 @@ impl Online {
     /// reach zones, and never once the login has been refused or the
     /// connection has failed -- following it would send the refused password
     /// to another server, a wrong try there too.
+    #[cfg(test)]
     fn may_follow_redirect(&self) -> bool {
-        self.reach.is_some()
-            && self.refused.is_none()
-            && self.error.is_none()
-            && self.new_account.is_none()
+        self.redirect_verdict() == RedirectVerdict::Follow
     }
 
-    /// A redirect while the player is being asked whether to create the name:
-    /// taken as a cancel. The question goes and the connection closes, so no
-    /// login goes anywhere the player did not choose.
-    fn redirected_while_asking(&mut self) {
-        log::info!("redirected while asking to create the name: cancelled");
+    /// What to do with a redirect now.
+    ///
+    /// Followed only once the zone has let the login in, with no question to
+    /// the player open: a zone that sends players on after admitting them --
+    /// as real zones do -- is followed, and the same name and password go to
+    /// the zone it names. Before the login is answered, or while the player is
+    /// asked whether to create the name or fills in the registration form, a
+    /// redirect would hand the password to an address the player never chose:
+    /// it is a cancel. After a refusal or a failure it is not followed at all.
+    fn redirect_verdict(&self) -> RedirectVerdict {
+        if self.reach.is_none() || self.refused.is_some() || self.error.is_some() {
+            RedirectVerdict::Ignore
+        } else if self.new_account.is_some() {
+            RedirectVerdict::Cancel(
+                "No account was created: the zone sent the connection on to another zone.",
+            )
+        } else if self.registration {
+            RedirectVerdict::Cancel(
+                "The zone sent the connection on to another zone before the registration \
+                 form was answered. Nothing was sent there.",
+            )
+        } else if self.session.admitted_with().is_none() {
+            RedirectVerdict::Cancel(
+                "The zone sent the connection on to another zone before answering the \
+                 login. Nothing was sent there.",
+            )
+        } else {
+            RedirectVerdict::Follow
+        }
+    }
+
+    /// A redirect taken as a cancel: any open question goes, the connection
+    /// closes and the form says why.
+    fn cancel_redirect(&mut self, why: &str) {
+        log::info!("a redirect was taken as a cancel");
         self.new_account = None;
-        self.error =
-            Some("No account was created: the zone sent the connection on to another zone.".into());
+        self.registration = false;
+        self.error = Some(why.to_string());
         self.session.disconnect();
+    }
+
+    /// The refusal code to hand the start-up form, for the name and zone the
+    /// player picked: none when it came from a server reached by a redirect,
+    /// which says nothing about the picked zone's saved password.
+    pub fn refused_by_the_zone_picked(&self) -> Option<u8> {
+        if self.redirected { None } else { self.refused }
     }
 
     /// The session did not send the login, and says why.
@@ -746,6 +795,7 @@ impl Online {
         match Online::open(&opts, resolution, &supplied, login_id) {
             Ok(mut next) => {
                 next.redirects = count;
+                next.redirected = true;
                 next.early_chat = std::mem::take(&mut self.early_chat);
                 next.status = format!("The zone sent you on to {server}. Connecting...");
                 *self = next;
@@ -970,9 +1020,76 @@ mod tests {
         let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
         net.new_account = Some(("Ace".into(), None));
         assert!(!net.may_follow_redirect(), "not followed");
-        net.redirected_while_asking();
+        net.cancel_redirect("No account was created.");
         assert!(net.new_account.is_none(), "the question goes");
         assert!(net.error.is_some(), "and the form says why");
+    }
+
+    /// A login answer, as the zone sends it.
+    fn admit(net: &mut Online, code: u8) {
+        let mut response = vec![0u8; 36];
+        response[0] = oss_proto::s2c::kind::LOGIN_RESPONSE;
+        response[1] = code;
+        net.session.feed(
+            0,
+            &oss_formats::replay::Record {
+                kind: oss_formats::replay::RecordKind::ServerPacket,
+                time_ms: 0,
+                data: response,
+            },
+        );
+    }
+
+    /// A redirect before the zone has answered the login is a cancel: nothing
+    /// goes to the address it names. Once the zone has let the login in, a
+    /// redirect is followed, as real zones send players on after admitting
+    /// them. While the registration form is open, a cancel again.
+    #[test]
+    fn a_redirect_is_followed_only_after_the_login_is_let_in() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        assert!(
+            net.session.admitted_with().is_none(),
+            "nothing answered yet"
+        );
+        assert!(matches!(
+            net.redirect_verdict(),
+            super::RedirectVerdict::Cancel(_)
+        ));
+        admit(&mut net, oss_proto::s2c::login_code::OK);
+        assert_eq!(
+            net.redirect_verdict(),
+            super::RedirectVerdict::Follow,
+            "let in"
+        );
+        net.registration = true;
+        assert!(
+            matches!(net.redirect_verdict(), super::RedirectVerdict::Cancel(_)),
+            "form open"
+        );
+        net.cancel_redirect("why");
+        assert!(!net.registration && net.error.is_some());
+    }
+
+    /// A refusal from a server reached by a redirect is not the picked zone's.
+    #[test]
+    fn a_redirected_servers_refusal_is_not_the_picked_zones() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        net.refused = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
+        assert_eq!(net.refused_by_the_zone_picked(), net.refused);
+        net.redirected = true;
+        assert_eq!(net.refused_by_the_zone_picked(), None);
+    }
+
+    /// A password that is empty to a zone -- one beginning with NUL -- is
+    /// refused like an empty one.
+    #[test]
+    fn a_leading_nul_is_an_empty_password() {
+        let supplied = Supplied::default();
+        let mut opts = options();
+        opts.password = "\0x".into();
+        assert!(super::session_config(&opts, (800, 600), &supplied, 0).is_err());
     }
 
     /// A login the session would not send says why, and goes no further.
@@ -993,6 +1110,7 @@ mod tests {
     fn no_redirect_is_followed_after_a_refusal() {
         let supplied = Supplied::default();
         let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        admit(&mut net, oss_proto::s2c::login_code::OK);
         assert!(net.may_follow_redirect());
         net.refused = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
         assert!(!net.may_follow_redirect(), "refused");

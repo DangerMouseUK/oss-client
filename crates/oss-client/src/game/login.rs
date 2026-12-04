@@ -33,6 +33,17 @@ const MAX_FIELD: usize = 64;
 /// at most 31 characters, one byte each, so a 32nd would never reach a zone.
 pub(crate) const MAX_PASSWORD: usize = 31;
 
+/// Said beside a refusal when the name or password has a character outside
+/// plain English. Before 0.1.0-dev13 this client sent such characters as two
+/// or more bytes; it now sends one, as real Continuum does, so a name made
+/// with an older build may not match.
+pub const OLDER_BUILD_HINT: &str = "If you created this name with an Open SubSpace version before 0.1.0-dev13, characters like \u{e9} or \u{a3} are now sent as real Continuum sends them; this name may need re-creating.";
+
+/// Whether `text` has a character outside plain ASCII.
+pub fn beyond_ascii(text: &str) -> bool {
+    !text.is_ascii()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Name,
@@ -279,6 +290,11 @@ impl Login {
         if let Some(v) = l.base.arena.as_deref().and_then(field) {
             l.arena = v;
         }
+        // A password the command line gave is in the box as stars, like a
+        // saved one: the first key typed replaces it rather than adding to it.
+        if !l.password.is_empty() {
+            l.recalled = l.account();
+        }
         // Start where there's something to type.
         l.focus = usize::from(!l.name.is_empty());
         l
@@ -485,26 +501,35 @@ impl Login {
     /// if the name or zone changes -- and the saved password is offered again.
     /// A Remember tick carried back with the form belongs to the account it
     /// was made for, not to the next one.
-    pub fn came_back(&mut self, wrong_password: bool) {
+    ///
+    /// `picked_zone` is false when the refusal came from a server the zone
+    /// redirected the connection to: it says nothing about the saved password
+    /// for the zone the player picked, so that is neither closed nor deleted.
+    pub fn came_back(&mut self, wrong_password: bool, picked_zone: bool) {
         let who = self.account();
         if wrong_password {
-            if let Some(who) = &who
-                && !self.closed.contains(who)
-            {
-                self.closed.push(who.clone());
+            let saved_in_box = std::mem::take(&mut self.saved_in_box);
+            if picked_zone && let Some(who) = &who {
+                if !self.closed.contains(who) {
+                    self.closed.push(who.clone());
+                }
+                if saved_in_box {
+                    self.forget = Some(who.clone());
+                }
             }
-            if std::mem::take(&mut self.saved_in_box)
-                && let Some(who) = &who
-            {
-                self.forget = Some(who.clone());
-            }
+            let hint = beyond_ascii(&self.name) || beyond_ascii(&self.password);
             self.password.clear();
             self.recalled = None;
             self.focus_on(Field::Password);
-            self.error = Some(match self.error.take() {
+            let said = match self.error.take() {
                 Some(said) if said.starts_with("Wrong password") => said,
                 Some(said) => format!("Wrong password. {said}"),
                 None => "Wrong password".into(),
+            };
+            self.error = Some(if hint {
+                format!("{said} {OLDER_BUILD_HINT}")
+            } else {
+                said
             });
         } else if !self.password.is_empty() {
             self.recalled.clone_from(&who);

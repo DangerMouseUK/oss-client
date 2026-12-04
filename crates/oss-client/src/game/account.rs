@@ -248,7 +248,7 @@ impl Prompt {
     /// The offer to create the name the zone said it does not know, asked as
     /// Continuum asks it. `zone_text` is anything the zone said with the
     /// offer, shown under the question when there is some.
-    pub fn new_account(zone_text: Option<&str>) -> Self {
+    pub fn new_account(zone_text: Option<&str>, note: Option<&str>) -> Self {
         let width = NEW_USER_COLUMNS - 2;
         let mut lines = notes(NEW_USER_QUESTION, width, color::WHITE, false);
         if let Some(text) = zone_text.filter(|t| !t.trim().is_empty()) {
@@ -259,6 +259,12 @@ impl Prompt {
                 color::WHITE,
                 false,
             ));
+        }
+        // A line of ours, apart from the zone's words: see
+        // [`OLDER_BUILD_HINT`](crate::game::login::OLDER_BUILD_HINT).
+        if let Some(note) = note {
+            lines.push(Line::Gap);
+            lines.extend(notes(note, width, color::WHITE, false));
         }
         Self {
             kind: Kind::NewAccount,
@@ -377,6 +383,20 @@ impl Prompt {
     /// move between lines. Enter answers yes and Esc no. The new-account
     /// question, which has nothing to type in, also takes Y and N, as the
     /// buttons of the Windows message box it copies do.
+    /// Whether the box's notes, run together, contain `text`.
+    #[cfg(test)]
+    pub fn says(&self, text: &str) -> bool {
+        let words: Vec<String> = self
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Note { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        words.join(" ").contains(text)
+    }
+
     pub fn input(&mut self, strokes: &[Stroke], shift: bool) -> Option<Answer> {
         if std::mem::take(&mut self.fresh) {
             return None;
@@ -713,12 +733,12 @@ mod tests {
     #[test]
     fn the_box_ignores_keys_from_its_first_frame() {
         use winit::keyboard::KeyCode;
-        let mut p = Prompt::new_account(None);
+        let mut p = Prompt::new_account(None, None);
         let yes = [Stroke::press(KeyCode::KeyY).typing('y')];
         assert_eq!(p.input(&[Stroke::press(KeyCode::Enter)], false), None);
         assert_eq!(p.input(&yes, false), Some(Answer::Create));
 
-        let mut p = Prompt::new_account(None);
+        let mut p = Prompt::new_account(None, None);
         assert_eq!(p.input(&yes, false), None, "the first frame");
     }
 
@@ -774,12 +794,12 @@ mod tests {
     /// the account is made with the password the login was sent with.
     #[test]
     fn the_offer_asks_continuums_question_and_nothing_else() {
-        let p = Prompt::new_account(None);
+        let p = Prompt::new_account(None, None);
         assert_eq!(note_text(&p), NEW_USER_QUESTION);
         assert!(labels(&p).is_empty(), "no second password");
         assert_eq!((p.yes, p.no), ("Enter = Yes", "Esc = No"));
 
-        let p = Prompt::new_account(Some("  Welcome!  "));
+        let p = Prompt::new_account(Some("  Welcome!  "), None);
         assert!(note_text(&p).ends_with("The zone says: Welcome!"));
     }
 
@@ -791,7 +811,7 @@ mod tests {
             (KeyCode::NumpadEnter, Answer::Create),
             (KeyCode::Escape, Answer::Cancel),
         ] {
-            let mut p = shown(Prompt::new_account(None));
+            let mut p = shown(Prompt::new_account(None, None));
             assert_eq!(p.input(&keys(&[k]), false), Some(want));
         }
         for (s, want) in [
@@ -800,10 +820,10 @@ mod tests {
             ("n", Answer::Cancel),
             ("N", Answer::Cancel),
         ] {
-            let mut p = shown(Prompt::new_account(None));
+            let mut p = shown(Prompt::new_account(None, None));
             assert_eq!(p.input(&typed(s), false), Some(want), "{s}");
         }
-        let mut p = shown(Prompt::new_account(None));
+        let mut p = shown(Prompt::new_account(None, None));
         assert_eq!(p.input(&typed("q"), false), None, "any other key waits");
     }
 
@@ -812,7 +832,7 @@ mod tests {
     /// by hand because drawing needs a window.
     #[test]
     fn the_pointer_can_answer_both_ways() {
-        let mut p = shown(Prompt::new_account(None));
+        let mut p = shown(Prompt::new_account(None, None));
         p.spots = vec![
             (Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes),
             (Rect::new(50.0, 20.0, 40.0, 13.0), Spot::No),
