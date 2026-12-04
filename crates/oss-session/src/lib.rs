@@ -499,7 +499,11 @@ pub enum SessionEvent {
     Playing,
     PlayerEntered(i16),
     PlayerLeft(i16),
-    PlayerMoved(i16),
+    /// A player's position report was taken, carried with the event: two can be
+    /// taken for one player before events are read (a shot, then a batched entry
+    /// moments later), and the player's position by then is only the last of
+    /// them.
+    PlayerMoved(i16, RemotePosition),
     ShipChanged {
         pid: i16,
         ship: u8,
@@ -822,15 +826,23 @@ impl Session {
                 if let Some(("server_ticks", v)) = rec.as_meta()
                     && let Ok(ticks) = v.parse::<u32>()
                 {
-                    self.replay_clock = Some((now_ms, ticks));
+                    self.replay_clock = Some((u64::from(rec.time_ms), ticks));
                 }
             }
             // The recorder's own movement and shots, shown like anyone else's.
             RecordKind::ClientPacket => {
-                if let Ok(oss_proto::C2SPacket::Position(p)) =
-                    oss_proto::C2SPacket::decode(&rec.data)
-                    && let Some(pid) = self.pid
-                {
+                let Ok(oss_proto::C2SPacket::Position(p)) = oss_proto::C2SPacket::decode(&rec.data)
+                else {
+                    return;
+                };
+                // Each one is stamped with the server's time as the client knew it
+                // when it was sent, so the replay's clock follows them. The clock
+                // noted when recording started is often from before the time sync
+                // and far off, and a batched position's 10-bit stamp, unlike a
+                // 16-bit one, is read wrongly from a clock that far off. Taken at
+                // the record's own time: it may be fed a frame or more later.
+                self.replay_clock = Some((u64::from(rec.time_ms), p.time));
+                if let Some(pid) = self.pid {
                     self.update_position(
                         None,
                         pid,
@@ -1488,6 +1500,18 @@ impl Session {
                     },
                 );
             }
+            S2CPacket::BatchedSmallPositions(b) => {
+                let now_ticks = self.server_ticks(now_ms);
+                for e in &b.entries {
+                    self.batched_position(now_ticks, e.pid as i16, &e.motion, None);
+                }
+            }
+            S2CPacket::BatchedLargePositions(b) => {
+                let now_ticks = self.server_ticks(now_ms);
+                for e in &b.entries {
+                    self.batched_position(now_ticks, e.pid as i16, &e.motion, Some(e.status));
+                }
+            }
             S2CPacket::ShipChange(c) => {
                 let ship = (c.ship as u8).min(SPECTATOR);
                 if let Some(p) = self.players.get_mut(&c.pid) {
@@ -1597,8 +1621,10 @@ impl Session {
 
     /// Takes a position report for `pid`, unless it is out of order or its stamp
     /// is bad. `now_ticks` is the server clock now. Playing a recording back
-    /// skips the check against it: a recording's clock is noted when recording
-    /// starts, usually before the time sync, so it can be far from the stamps.
+    /// skips the check against it: the replay's clock follows the recorder's own
+    /// position stamps once one has been fed, but until then it is the clock noted
+    /// when recording started, often from before the time sync and far from the
+    /// stamps.
     ///
     /// The two tests are the original client's (nullspace
     /// `IsNewerPositionPacket` and the check before it, MIT): a stamp
@@ -1607,6 +1633,18 @@ impl Session {
     /// when it is *slightly* older, so that if a bad stamp did get in, the next
     /// good one, being far from it, replaces it instead of every later report
     /// being refused as out of order for minutes.
+    ///
+    /// "Older" compares when each report was *sent*: a full report's stamp is when
+    /// the server passed it on, a batched entry's when the player sent it, so the
+    /// full report's latency byte comes off first. The original compares the
+    /// stamps as they come, which drops every batched entry sent less than the
+    /// sender's upload time after a full report: several, for a player on a slow
+    /// line, after each one.
+    ///
+    /// A report carrying a shot is the exception and compares stamps as they come,
+    /// as the original does. Servers pass a shot on even when its position is
+    /// older than the last one, stamped when they pass it on; by when it was sent
+    /// it would be refused, and the shot would never be fired.
     fn update_position(&mut self, now_ticks: Option<u32>, pid: i16, pos: RemotePosition) {
         if !self.playback
             && now_ticks
@@ -1614,16 +1652,73 @@ impl Session {
         {
             return;
         }
+        let shot = pos.weapon.is_some();
+        let when = |r: &RemotePosition| {
+            if shot {
+                r.server_ticks
+            } else {
+                r.server_ticks.wrapping_sub(r.c2s_latency as u32)
+            }
+        };
         if let Some(p) = self.players.get_mut(&pid) {
             if let Some(old) = p.position {
-                let newer = pos.server_ticks.wrapping_sub(old.server_ticks) as i32;
+                let newer = when(&pos).wrapping_sub(when(&old)) as i32;
                 if (-STAMP_RESYNC..0).contains(&newer) {
                     return;
                 }
             }
             p.position = Some(pos);
-            self.events.push_back(SessionEvent::PlayerMoved(pid));
+            self.events.push_back(SessionEvent::PlayerMoved(pid, pos));
         }
+    }
+
+    /// One entry of an S2C `0x39`/`0x3A` batched position packet, which zones
+    /// can send for most of a player's movement, with a full `0x28`/`0x05` only
+    /// now and then. As the original
+    /// client reads it (nullspace `OnBatchedSmallPositionPacket` and
+    /// `OnBatchedLargePositionPacket`, MIT):
+    ///
+    /// - position, velocity and rotation come from the entry;
+    /// - the stamp is 10 bits, and it is the sender's own time, so there is no
+    ///   latency byte to add: the age is the clock's distance from it alone;
+    /// - bounty and energy are not carried, so they stay as they were;
+    /// - the stamp tests are the same as for any other report.
+    ///
+    /// Status differs from the original, which keeps the status it had (all of it
+    /// for a small entry, bits 6-7 for a large one). Servers send a small entry
+    /// only while the player's status is 0, and a large one only while bits 6-7
+    /// are clear, so the entry says what the status is: 0, or the large entry's
+    /// own bits. Kept, a cloak dropped or a safe zone left since the last full
+    /// report would stay shown until the next one, up to a second or two later.
+    fn batched_position(
+        &mut self,
+        now_ticks: u32,
+        pid: i16,
+        m: &oss_proto::common::PackedMotion,
+        status: Option<u8>,
+    ) {
+        let Some(player) = self.players.get(&pid) else {
+            return;
+        };
+        let last = player.position;
+        let status = status.map_or(0, |s| s & 0x3F);
+        self.update_position(
+            Some(now_ticks),
+            pid,
+            RemotePosition {
+                x: m.x as i16,
+                y: m.y as i16,
+                x_speed: m.x_speed,
+                y_speed: m.y_speed,
+                rotation: m.rotation % 40,
+                status,
+                bounty: last.map_or(0, |p| p.bounty),
+                energy: last.and_then(|p| p.energy),
+                server_ticks: extend_stamp(now_ticks, m.time as u32, 10),
+                c2s_latency: 0,
+                weapon: None,
+            },
+        );
     }
 
     fn maybe_playing(&mut self) {
@@ -2442,12 +2537,23 @@ const STAMP_RESYNC: i32 = 999;
 
 /// Extends a 16-bit server timestamp to the full tick count nearest `now`.
 fn extend_ticks(now: u32, low: u16) -> u32 {
-    let candidate = (now & !0xFFFF) | low as u32;
+    extend_stamp(now, low as u32, 16)
+}
+
+/// Extends the low `bits` bits of a server timestamp to the full tick count
+/// nearest `now`. Batched positions carry only 10 bits. The original client
+/// puts those in `now`'s own 1024-tick block, so a report sent just before a
+/// block boundary and arriving just after it lands a block in the future and is
+/// thrown away; the nearest block keeps it.
+fn extend_stamp(now: u32, low: u32, bits: u32) -> u32 {
+    let span = 1u32 << bits;
+    let candidate = (now & !(span - 1)) | (low & (span - 1));
     let diff = candidate.wrapping_sub(now) as i32;
-    if diff > 0x8000 {
-        candidate.wrapping_sub(0x1_0000)
-    } else if diff < -0x8000 {
-        candidate.wrapping_add(0x1_0000)
+    let half = (span / 2) as i32;
+    if diff > half {
+        candidate.wrapping_sub(span)
+    } else if diff < -half {
+        candidate.wrapping_add(span)
     } else {
         candidate
     }
@@ -2963,10 +3069,18 @@ mod tests {
         b
     }
 
+    fn moved_pid(s: &mut Session, pid: i16) -> bool {
+        let mut any = false;
+        while let Some(e) = s.poll_event() {
+            any |= matches!(e, SessionEvent::PlayerMoved(p, _) if p == pid);
+        }
+        any
+    }
+
     fn moved(s: &mut Session) -> bool {
         let mut any = false;
         while let Some(e) = s.poll_event() {
-            any |= matches!(e, SessionEvent::PlayerMoved(3));
+            any |= matches!(e, SessionEvent::PlayerMoved(3, _));
         }
         any
     }
@@ -3035,6 +3149,418 @@ mod tests {
             ),
         );
         assert!(moved(&mut s));
+    }
+
+    fn motion(time: u32, x: u16, x_speed: i16, rotation: u8) -> oss_proto::common::PackedMotion {
+        oss_proto::common::PackedMotion {
+            rotation,
+            time: (time & 0x3FF) as u16,
+            x,
+            y: 5000,
+            x_speed,
+            y_speed: -1234,
+        }
+    }
+
+    fn batched_small(entries: &[(u8, oss_proto::common::PackedMotion)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        s2c::BatchedSmallPositions {
+            entries: entries
+                .iter()
+                .map(|&(pid, motion)| oss_proto::common::SmallBatchedPosition { pid, motion })
+                .collect(),
+        }
+        .encode(&mut b);
+        b
+    }
+
+    fn batched_large(pid: u16, status: u8, motion: oss_proto::common::PackedMotion) -> Vec<u8> {
+        let mut b = Vec::new();
+        s2c::BatchedLargePositions {
+            entries: vec![oss_proto::common::LargeBatchedPosition {
+                pid,
+                status,
+                motion,
+            }],
+        }
+        .encode(&mut b);
+        b
+    }
+
+    /// A session playing, with players 3 and 4 known, at a moment whose clock sits
+    /// just past a 1024-tick boundary.
+    fn batch_session() -> (Session, u64, u32) {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.players.insert(3, player(3));
+        s.players.insert(4, player(4));
+        let now_ms = 2_048_040;
+        let now = s.server_ticks(now_ms);
+        assert_eq!(
+            now & 0x3FF,
+            4,
+            "the clock is 4 ticks into its 1024-tick block"
+        );
+        (s, now_ms, now)
+    }
+
+    /// Zones send most of a Continuum player's movement as batched positions, with
+    /// a full report only about once a second. Dropping them left that player
+    /// coasting for a second at a time and then corrected by tens of pixels, again
+    /// and again. Each entry moves its player; the 10-bit stamp is placed in the
+    /// block nearest the clock, so a report sent just before a block boundary is
+    /// not read as one from a block ahead; and since the stamp is the sender's own
+    /// time there is no latency byte to add.
+    #[test]
+    fn batched_small_positions_move_each_player() {
+        let (mut s, now_ms, now) = batch_session();
+        let earlier = now - 10;
+        s.handle_packet(
+            now_ms,
+            &batched_small(&[
+                (3, motion(earlier, 700, 2900, 37)),
+                (4, motion(now - 2, 900, -2900, 41)),
+            ]),
+        );
+        let mut moved_pids = Vec::new();
+        while let Some(e) = s.poll_event() {
+            if let SessionEvent::PlayerMoved(pid, _) = e {
+                moved_pids.push(pid);
+            }
+        }
+        assert_eq!(moved_pids, vec![3, 4]);
+        let p = s.player(3).unwrap().position.unwrap();
+        assert_eq!(
+            (p.x, p.y, p.x_speed, p.y_speed, p.rotation),
+            (700, 5000, 2900, -1234, 37)
+        );
+        assert_eq!(p.server_ticks, earlier, "from the block before the clock's");
+        assert_eq!(p.c2s_latency, 0);
+        assert_eq!(p.weapon, None);
+        // Rotation is six bits on the wire; anything past 39 wraps as it does for
+        // a full report.
+        assert_eq!(s.player(4).unwrap().position.unwrap().rotation, 1);
+    }
+
+    /// The same two stamp checks as for full reports: three seconds or more ahead
+    /// is dropped, slightly older than the last is dropped, and far older than a
+    /// held bad stamp replaces it.
+    #[test]
+    fn batched_positions_get_the_stamp_checks() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now + 400, 100, 0, 0))]));
+        assert!(!moved(&mut s), "400 ticks ahead");
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 5, 200, 0, 0))]));
+        assert!(moved(&mut s));
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 8, 300, 0, 0))]));
+        assert!(!moved(&mut s), "older than the last");
+        let p = s.player(3).unwrap().position.unwrap();
+        s.players.get_mut(&3).unwrap().position = Some(RemotePosition {
+            server_ticks: now + 2_000,
+            ..p
+        });
+        s.handle_packet(now_ms, &batched_large(3, 0, motion(now, 400, 0, 0)));
+        assert!(moved(&mut s), "a held bad stamp gives way");
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 400);
+    }
+
+    /// Batched entries don't carry bounty or energy: those stay as the last full
+    /// report left them. Servers send a small entry only while the player's status
+    /// is 0 and a large one only while bits 6-7 are clear, so status is 0 for a
+    /// small entry and exactly the large entry's bits for a large one; a cloak, UFO
+    /// or warp flash from the last full report is not carried on.
+    #[test]
+    fn batched_positions_keep_bounty_and_energy_and_take_status_from_the_entry() {
+        use oss_proto::position::status;
+        let (mut s, now_ms, now) = batch_session();
+        let mut full = Vec::new();
+        oss_proto::S2CPosition {
+            time: (now - 40) as u16,
+            x: 50,
+            y: 60,
+            bounty: 77,
+            player_id: 3,
+            status: status::FLASH | status::CLOAK | status::UFO | 0x80,
+            tail: oss_proto::PositionTail::Energy(900),
+            ..Default::default()
+        }
+        .encode(&mut full);
+        s.handle_packet(now_ms, &full);
+        assert!(moved(&mut s));
+
+        s.handle_packet(
+            now_ms,
+            &batched_large(
+                3,
+                status::FLASH | status::SAFEZONE,
+                motion(now - 30, 80, 0, 0),
+            ),
+        );
+        assert!(moved(&mut s));
+        let p = s.player(3).unwrap().position.unwrap();
+        assert_eq!(p.status, status::FLASH | status::SAFEZONE);
+        assert_eq!((p.x, p.bounty, p.energy), (80, 77, Some(900)));
+
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 20, 70, 0, 0))]));
+        assert!(moved(&mut s));
+        let p = s.player(3).unwrap().position.unwrap();
+        assert_eq!(
+            p.status, 0,
+            "neither the flash nor the safe zone carries on"
+        );
+        assert_eq!((p.x, p.bounty, p.energy), (70, 77, Some(900)));
+    }
+
+    /// The first report of a player can be a batched one: nothing to keep, so
+    /// bounty 0 and no energy until a full report says.
+    #[test]
+    fn a_first_batched_entry_has_nothing_to_keep() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &batched_large(4, 0x02, motion(now, 90, 0, 0)));
+        assert!(moved_pid(&mut s, 4));
+        let p = s.player(4).unwrap().position.unwrap();
+        assert_eq!((p.x, p.status, p.bounty, p.energy), (90, 0x02, 0, None));
+    }
+
+    /// A large entry's player id has 10 bits.
+    #[test]
+    fn a_large_batched_entry_reaches_a_player_id_past_255() {
+        let (mut s, now_ms, now) = batch_session();
+        s.players.insert(300, player(300));
+        s.handle_packet(now_ms, &batched_large(300, 0, motion(now, 33, 0, 0)));
+        assert!(moved_pid(&mut s, 300));
+        assert_eq!(s.player(300).unwrap().position.unwrap().x, 33);
+    }
+
+    /// Near the end of a 1024-tick block, a stamp a few ticks ahead of the clock
+    /// belongs to the next block; and the future limit is 300 ticks exactly.
+    #[test]
+    fn batched_stamps_reach_into_the_next_block_up_to_the_future_limit() {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.players.insert(3, player(3));
+        let now_ms = 20_490_200;
+        let now = s.server_ticks(now_ms);
+        assert_eq!(now & 0x3FF, 1020);
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now + 10, 10, 0, 0))]));
+        assert!(moved(&mut s));
+        assert_eq!(
+            s.player(3).unwrap().position.unwrap().server_ticks,
+            now + 10
+        );
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now + 300, 20, 0, 0))]));
+        assert!(!moved(&mut s), "300 ahead is dropped");
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now + 299, 30, 0, 0))]));
+        assert!(moved(&mut s), "299 ahead is kept");
+    }
+
+    /// Full reports and batched entries for one player arrive mixed together. A
+    /// full report's stamp is when the server passed it on, a batched entry's when
+    /// the sender sent it, so they are compared by when each was sent: the newer
+    /// one stands, and an older one of either kind never overwrites it.
+    #[test]
+    fn batched_and_full_reports_interleave_by_stamp() {
+        let (mut s, now_ms, now) = batch_session();
+        // Passed on at now-20 after 4 ticks on the way: sent at now-24.
+        s.handle_packet(now_ms, &small_position(3, (now - 20) as u16, 100));
+        assert!(moved(&mut s));
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 25, 200, 0, 0))]));
+        assert!(
+            !moved(&mut s),
+            "an older batched entry loses to a full report"
+        );
+        // Stamped before the full report, but sent after it.
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 22, 250, 0, 0))]));
+        assert!(moved(&mut s), "sent after the full report, so newer");
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 10, 300, 0, 0))]));
+        assert!(moved(&mut s));
+        s.handle_packet(now_ms, &small_position(3, (now - 15) as u16, 400));
+        assert!(
+            !moved(&mut s),
+            "an older full report loses to a batched entry"
+        );
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 300);
+        s.handle_packet(now_ms, &small_position(3, now as u16, 500));
+        assert!(moved(&mut s));
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 500);
+    }
+
+    /// An entry for a player the session doesn't know is skipped, and the rest of
+    /// the packet still applies.
+    #[test]
+    fn a_batched_entry_for_an_unknown_player_is_skipped() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(
+            now_ms,
+            &batched_small(&[(9, motion(now, 10, 0, 0)), (3, motion(now, 20, 0, 0))]),
+        );
+        assert!(moved(&mut s));
+        assert!(s.player(9).is_none());
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 20);
+    }
+
+    /// A weapon report for player 3 at x = `x`, stamped `time`.
+    fn weapon_report(time: u16, x: i16) -> Vec<u8> {
+        let mut weapon = WeaponInfo::default();
+        weapon.set_kind(1);
+        let mut b = Vec::new();
+        oss_proto::S2CWeapon {
+            time,
+            x,
+            y: 6000,
+            player_id: 3,
+            c2s_latency: 4,
+            weapon,
+            ..Default::default()
+        }
+        .encode(&mut b);
+        b
+    }
+
+    /// The reports carried by the move events now waiting, in order.
+    fn moves(s: &mut Session) -> Vec<RemotePosition> {
+        let mut out = Vec::new();
+        while let Some(e) = s.poll_event() {
+            if let SessionEvent::PlayerMoved(3, pos) = e {
+                out.push(pos);
+            }
+        }
+        out
+    }
+
+    /// A shot and a batched entry for one player, taken before events are read,
+    /// in either order. Each move event carries its own report, so the shot is in
+    /// exactly one of them, at the place it was fired from. Read from the player's
+    /// latest position instead, as the game used to, both events showed the
+    /// batched entry (the shot lost) or both the shot (fired twice).
+    #[test]
+    fn a_shot_and_a_batched_entry_in_one_read_fire_once_in_either_order() {
+        // Shot first, then a later batched entry.
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &weapon_report((now - 20) as u16, 111));
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 10, 222, 0, 0))]));
+        let m = moves(&mut s);
+        assert_eq!(m.len(), 2);
+        let shots: Vec<_> = m.iter().filter(|p| p.weapon.is_some()).collect();
+        assert_eq!(shots.len(), 1, "fired once");
+        assert_eq!(shots[0].x, 111, "from where it was fired");
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 222);
+
+        // Batched entry first, then a later shot.
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 30, 333, 0, 0))]));
+        s.handle_packet(now_ms, &weapon_report((now - 20) as u16, 444));
+        let m = moves(&mut s);
+        assert_eq!(m.len(), 2);
+        let shots: Vec<_> = m.iter().filter(|p| p.weapon.is_some()).collect();
+        assert_eq!(shots.len(), 1, "fired once");
+        assert_eq!(shots[0].x, 444, "from where it was fired");
+        assert_eq!(m[0].x, 333);
+    }
+
+    /// A shot passed on late, its position older by when it was sent than a
+    /// batched entry already taken, still fires: a report with a shot is ordered
+    /// by its stamp, as the original orders every report.
+    #[test]
+    fn a_late_shot_still_fires() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 22, 100, 0, 0))]));
+        assert_eq!(moves(&mut s).len(), 1);
+        // Passed on at now-20 after 4 ticks on the way: sent at now-24.
+        s.handle_packet(now_ms, &weapon_report((now - 20) as u16, 200));
+        let m = moves(&mut s);
+        assert_eq!(m.len(), 1, "taken");
+        assert!(m[0].weapon.is_some(), "and fired");
+    }
+
+    /// Between two full reports without a shot, the one sent later stands, though
+    /// the server may pass them on in the other order of stamps when their upload
+    /// times differ.
+    #[test]
+    fn full_reports_are_ordered_by_when_they_were_sent() {
+        let (mut s, now_ms, now) = batch_session();
+        let full = |time: u32, latency: u8, x: i16| {
+            let mut b = Vec::new();
+            oss_proto::S2CPosition {
+                time: time as u16,
+                x,
+                y: 8000,
+                player_id: 3,
+                c2s_latency: latency,
+                ..Default::default()
+            }
+            .encode(&mut b);
+            b
+        };
+        // Sent at now-14.
+        s.handle_packet(now_ms, &full(now - 10, 4, 100));
+        assert!(moved(&mut s));
+        // Stamped later, but sent at now-16: older.
+        s.handle_packet(now_ms, &full(now - 8, 8, 200));
+        assert!(!moved(&mut s));
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 100);
+    }
+
+    #[test]
+    fn stamps_extend_to_the_nearest_block() {
+        assert_eq!(extend_stamp(0x1_0404, 0x3F0, 10), 0x1_03F0);
+        assert_eq!(extend_stamp(0x1_07F0, 0x005, 10), 0x1_0805);
+        assert_eq!(extend_stamp(0x1_0404, 0x010, 10), 0x1_0410);
+        assert_eq!(extend_stamp(0x0_0003, 0x3FF, 10), 0xFFFF_FFFF);
+    }
+
+    /// Playing back, the replay's clock follows the stamps on the recorder's own
+    /// position packets, which carry the server's time as the client knew it. A
+    /// recording whose noted start clock is far off (taken before the time sync)
+    /// still reads a batched entry's 10-bit stamp from the right block.
+    #[test]
+    fn playback_takes_its_clock_from_the_recorders_own_positions() {
+        let mut s = Session::playback(SessionConfig::default(), 0);
+        s.players.insert(3, player(3));
+        let rec = |kind, time_ms, data: Vec<u8>| oss_formats::replay::Record {
+            kind,
+            time_ms,
+            data,
+        };
+        s.feed(
+            0,
+            &rec(
+                oss_formats::replay::RecordKind::Meta,
+                0,
+                b"server_ticks=0".to_vec(),
+            ),
+        );
+        let server = 123_456_789u32;
+        let mut own = Vec::new();
+        C2SPosition {
+            time: server,
+            ..Default::default()
+        }
+        .encode(&mut own);
+        // Sent 2.0 s into the recording, fed a frame later.
+        s.feed(
+            2_016,
+            &rec(oss_formats::replay::RecordKind::ClientPacket, 2_000, own),
+        );
+        assert_eq!(
+            s.server_ticks(2_000),
+            server,
+            "the record's time, not the feed's"
+        );
+        assert_eq!(s.server_ticks(2_500), server + 50);
+        s.feed(
+            2_500,
+            &rec(
+                oss_formats::replay::RecordKind::ServerPacket,
+                2_500,
+                batched_small(&[(3, motion(server + 40, 10, 0, 0))]),
+            ),
+        );
+        assert!(moved(&mut s));
+        assert_eq!(
+            s.player(3).unwrap().position.unwrap().server_ticks,
+            server + 40
+        );
     }
 
     /// A zone whose billing server is down answers every login with

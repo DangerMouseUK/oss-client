@@ -1414,15 +1414,11 @@ impl Sandbox {
                         self.place_spawn(freq as u16);
                     }
                 }
-                SessionEvent::PlayerMoved(pid) => {
-                    let Some(pos) = self
-                        .net
-                        .as_ref()
-                        .and_then(|n| n.session.player(pid))
-                        .and_then(|p| p.position)
-                    else {
-                        continue;
-                    };
+                // The report this event is for, not the player's latest: a shot
+                // and a batched entry for one player can both arrive before this
+                // runs, and reading the latest for both fired the shot twice or
+                // not at all.
+                SessionEvent::PlayerMoved(pid, pos) => {
                     let Some(i) = self
                         .world
                         .ship_index(pid as u16)

@@ -982,7 +982,7 @@ fn logs_in_enters_arena_downloads_map_and_plays() {
     assert_eq!(replayed.player(9).map(|p| p.name.as_str()), Some("other"));
     assert!(
         seen.iter()
-            .any(|e| matches!(e, SessionEvent::PlayerMoved(5)))
+            .any(|e| matches!(e, SessionEvent::PlayerMoved(5, _)))
     );
     assert_eq!(
         replayed.me().and_then(|p| p.position).map(|p| (p.x, p.y)),
