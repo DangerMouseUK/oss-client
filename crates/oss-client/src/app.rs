@@ -271,6 +271,10 @@ struct LoginScreen {
     recall: crate::game::remember::Recall,
     /// A Play waiting for the store to look up the saved password.
     hold: Option<crate::game::remember::Hold>,
+    /// The zone rows as the last frame drew them: each row's index in the
+    /// list then, and its zone's address. A click finds its zone here, not by
+    /// the row's index in the list now, which pings may have re-sorted since.
+    drawn_zones: Vec<(usize, String)>,
     /// The held Play was the command line's rather than the player's: the
     /// form is not saved as the player's last choice when it goes through.
     held_for_command_line: bool,
@@ -499,6 +503,7 @@ impl App {
             recall,
             hold: None,
             held_for_command_line: false,
+            drawn_zones: Vec::new(),
         }));
         run.window.set_title("Open SubSpace");
         self.titled = None;
@@ -647,6 +652,7 @@ impl ApplicationHandler for App {
                     recall: Default::default(),
                     hold,
                     held_for_command_line,
+                    drawn_zones: Vec::new(),
                 }))
             }
         };
@@ -945,6 +951,7 @@ impl App {
                     shift: self.input.shift(),
                     clicked,
                     pointed,
+                    drawn_zones: &ls.drawn_zones,
                     now: std::time::Instant::now(),
                 },
             );
@@ -1111,6 +1118,7 @@ impl App {
                             recall,
                             hold: None,
                             held_for_command_line: false,
+                            drawn_zones: Vec::new(),
                         }));
                     }
                     (None, Some(err)) => return self.fail(event_loop, err),
@@ -1133,7 +1141,11 @@ impl App {
             // Kept for the way back: leaving the game returns to this form.
             let conn = *conn;
             // The zone has let us in, so the password was right: now, and only
-            // now, it is remembered (or a remembered one forgotten).
+            // now, it is remembered (or a remembered one forgotten). Under the
+            // name and zone on the form -- the zone the player picked -- even
+            // when it redirected the login to another server: that is the
+            // entry the player will pick next time, and a redirect stays on
+            // the same billing network, so the account is the same one.
             if let Some(login) = &conn.login
                 && let Some(store) = self.vault.store()
             {
@@ -1556,8 +1568,16 @@ fn draw_start_screen(
             continue;
         };
         let row = Rect::new(x + 2.0, y - 1.0, left_w - 4.0, 13.0);
-        spots.add(row, Spot::Field(field));
-        if focus == field || hovered(row) {
+        // Remember answers only to its own label and tick box, not to the rest
+        // of its line: a click there unticks, and unticking deletes.
+        let hit = if field == crate::game::login::Field::Remember {
+            let text_w = value_x - x + login.value(field).chars().count() as f32 * 8.0;
+            Rect::new(row.x, row.y, text_w.min(row.w), row.h)
+        } else {
+            row
+        };
+        spots.add(hit, Spot::Field(field));
+        if focus == field || hovered(hit) {
             c.color_rect(r, ui_color::HIGHLIGHT, row.x, row.y, row.w, row.h);
         }
         c.text(r, x + 4.0, y, color::GREEN, label);
@@ -1665,10 +1685,12 @@ fn draw_start_screen(
     c.text_right(r, x + w - 4.0, ly, color::DARK_RED, "Players  Ping");
     ly += 14.0;
     let first = b.selected.saturating_sub(rows - 1);
+    ls.drawn_zones.clear();
     let name_chars = ((list_w - 18.0 * 8.0) / 8.0).max(4.0) as usize;
     for (i, z) in b.zones.iter().enumerate().skip(first).take(rows) {
         let row = Rect::new(lx - 2.0, ly - 1.0, list_w + 2.0, 12.0);
         spots.add(row, Spot::Zone(i));
+        ls.drawn_zones.push((i, z.address.clone()));
         if i == b.selected || hovered(row) {
             c.color_rect(r, ui_color::HIGHLIGHT, row.x, row.y, row.w, 13.0);
         }
@@ -1875,6 +1897,8 @@ struct FormInput<'a> {
     clicked: bool,
     /// What the click landed on, against the regions the last frame drew.
     pointed: Option<Spot>,
+    /// The zone rows the last frame drew, as [`LoginScreen::drawn_zones`].
+    drawn_zones: &'a [(usize, String)],
     now: std::time::Instant,
 }
 
@@ -1901,6 +1925,7 @@ fn form_frame(
         shift,
         clicked,
         pointed,
+        drawn_zones,
         now,
     } = input;
     login.set_vault(vault.store().is_some());
@@ -1936,11 +1961,15 @@ fn form_frame(
             login.ship = oss_session::SPECTATOR;
             login.focus_on(crate::game::login::Field::Ship);
         }
+        // The zone drawn in that row when the player saw it, wherever pings
+        // have moved it since.
         Some(Spot::Zone(row)) => {
-            browser.select(row);
-            login.focus_zones();
-            if let Some(z) = browser.zones.get(row) {
-                login.server.clone_from(&z.address);
+            if let Some((_, address)) = drawn_zones.iter().find(|(i, _)| *i == row) {
+                if let Some(now_at) = browser.zones.iter().position(|z| z.address == *address) {
+                    browser.select(now_at);
+                }
+                login.focus_zones();
+                login.server.clone_from(address);
                 login.error = None;
             }
         }
@@ -2007,12 +2036,14 @@ fn form_frame(
         choice = None;
     }
     let mut from_command_line = false;
+    let mut waited = false;
     if choice.is_none()
         && let Some(waiting) = hold.clone()
     {
         match waiting.verdict(login, recall, vault, now) {
             remember::Verdict::Wait => {}
             remember::Verdict::Play => {
+                waited = true;
                 *hold = None;
                 from_command_line = std::mem::take(held_for_command_line);
                 choice = login.play();
@@ -2032,6 +2063,26 @@ fn form_frame(
                 }
             }
         }
+    }
+    // The client never sends an empty password: a zone counts one as a wrong
+    // try towards its lock-out, and an account with a saved password has a
+    // password. Play with an empty box stays on the form and says why --
+    // whatever emptied it, the player, a change of zone, or a store that did
+    // not answer.
+    if let Some(Choice::Connect(o)) = &choice
+        && o.password.is_empty()
+    {
+        // Could not read it: the store answered with an error, or a Play
+        // that waited for it gave up with no answer at all.
+        let unread = recall.unreadable(login) || (waited && recall.answer_for(login).is_none());
+        login.error = Some(if unread {
+            "Couldn't read your saved password; type it".into()
+        } else {
+            "Enter your password".into()
+        });
+        login.focus_on(crate::game::login::Field::Password);
+        choice = None;
+        from_command_line = false;
     }
     // Unticking Remember deletes the saved password. Done last in the frame,
     // whatever else it chose -- a Play in the same frame included, after which
@@ -2476,6 +2527,9 @@ mod saved_password_on_the_form {
         browser: crate::game::zones::ZoneBrowser,
         hold: Option<remember::Hold>,
         held: bool,
+        /// The zone rows as the last frame drew them; `None` draws the list
+        /// as it is now, every frame.
+        drawn: Option<Vec<(usize, String)>>,
         vault: Vault,
         now: Instant,
     }
@@ -2495,6 +2549,7 @@ mod saved_password_on_the_form {
                 browser,
                 hold: None,
                 held: false,
+                drawn: None,
                 vault: Vault::Ready(store),
                 now: Instant::now(),
             }
@@ -2520,6 +2575,11 @@ mod saved_password_on_the_form {
 
         fn frame_with(&mut self, strokes: &[Stroke], pointed: Option<Spot>) -> Option<Choice> {
             self.now += Duration::from_millis(16);
+            let drawn = self.drawn.clone().unwrap_or_else(|| {
+                (self.browser.zones.iter().enumerate())
+                    .map(|(i, z)| (i, z.address.clone()))
+                    .collect()
+            });
             let (choice, _) = form_frame(
                 FormParts {
                     login: &mut self.login,
@@ -2534,6 +2594,7 @@ mod saved_password_on_the_form {
                     shift: false,
                     clicked: pointed.is_some(),
                     pointed,
+                    drawn_zones: &drawn,
                     now: self.now,
                 },
             );
@@ -2670,7 +2731,11 @@ mod saved_password_on_the_form {
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back(refused);
-            assert_eq!(f.login.password, SAVED, "back with what was sent");
+            if refused == WRONG {
+                assert!(f.login.password.is_empty(), "a wrong password goes");
+            } else {
+                assert_eq!(f.login.password, SAVED, "back with what was sent");
+            }
             f.walk_to_zone_b();
             f.frame(&[]);
             assert_ne!(f.login.password, SAVED, "refused: {refused:?}");
@@ -2703,9 +2768,12 @@ mod saved_password_on_the_form {
         assert!(f.recall.looking(), "asked, and no answer yet");
         assert!(f.frame(&[enter()]).is_none(), "Play waits for the store");
         f.idle(HOLD_LIMIT.as_millis() as u64 - 100);
-        let (zone, sent) = f.play(&[]);
-        assert_eq!((zone.as_str(), sent.as_str()), (A, ""), "gave up waiting");
-        f.back(WRONG);
+        f.wait_frames(20);
+        assert!(f.hold.is_none(), "gave up waiting, and sent nothing");
+        assert_eq!(
+            f.login.error.as_deref(),
+            Some("Couldn't read your saved password; type it")
+        );
         gated.open();
         f.filled();
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
@@ -2764,6 +2832,225 @@ mod saved_password_on_the_form {
         f.frame(&[backspace()]);
         f.idle(2000);
         assert!(f.login.password.is_empty(), "not offered again");
+    }
+
+    /// Play with no password in the box, whatever emptied it, stays on the
+    /// form and says why: frames go by and nothing is sent.
+    fn sends_nothing(f: &mut Form) {
+        f.wait_frames(60);
+        assert!(f.hold.is_none(), "no Play left waiting");
+        assert_eq!(f.login.focused(), Field::Password, "the box is waiting");
+        assert!(f.login.error.is_some(), "and the form says why");
+    }
+
+    /// Walking to a zone with nothing saved and pressing Enter in one frame:
+    /// zone A's password leaves the box, and the empty box is not sent.
+    #[test]
+    fn a_zone_with_nothing_saved_gets_no_empty_password() {
+        let (mut f, mem) = Form::with_both();
+        mem.forget(&account("Pilot", B)).expect("forgot");
+        f.filled();
+        f.login.focus_zones();
+        let walk_and_play = [Stroke::press(KeyCode::ArrowDown), enter()];
+        assert!(f.frame(&walk_and_play).is_none());
+        sends_nothing(&mut f);
+        assert_eq!(f.login.error.as_deref(), Some("Enter your password"));
+    }
+
+    /// The same by clicks: a zone row, then Play.
+    #[test]
+    fn clicking_a_zone_with_nothing_saved_then_play_sends_nothing() {
+        let (mut f, mem) = Form::with_both();
+        mem.forget(&account("Pilot", B)).expect("forgot");
+        f.filled();
+        assert!(f.click(Spot::Zone(1), &[]).is_none());
+        assert!(f.click(Spot::Play, &[]).is_none());
+        sends_nothing(&mut f);
+    }
+
+    /// The password that came back with the form after a login -- refused as
+    /// wrong, or timed out -- is never added to: typing sends what was typed.
+    #[test]
+    fn a_returned_password_is_replaced_not_added_to() {
+        for refused in [WRONG, None] {
+            let mem = Arc::new(MemoryStore::default());
+            let mut f = Form::new(mem);
+            f.idle(1000);
+            f.type_text("wrong1");
+            assert_eq!(f.play(&[enter()]), (A.into(), "wrong1".into()));
+            f.back(refused);
+            f.idle(1000);
+            f.type_text("right1");
+            assert_eq!(
+                f.play(&[enter()]),
+                (A.into(), "right1".into()),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// A typed password the zone let in does not follow the form to another
+    /// zone or another name: it leaves, and that account's own saved password
+    /// is looked up.
+    #[test]
+    fn a_returned_password_stays_with_its_own_name_and_zone() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("TypedForA");
+        assert_eq!(f.play(&[enter()]), (A.into(), "TypedForA".into()));
+        f.back(None);
+        f.walk_to_zone_b();
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.play(&[enter()]), (B.into(), SAVED_B.into()));
+        f.back(None);
+        f.login.name = "Someone".into();
+        f.idle(1000);
+        assert!(f.login.password.is_empty(), "nothing saved for this name");
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+    }
+
+    /// Left and Right on the Remember line do nothing to it: only Space, or a
+    /// click on its box or label, unticks, and unticking deletes.
+    #[test]
+    fn only_space_unticks_remember() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::ArrowLeft)]);
+        f.frame(&[Stroke::press(KeyCode::ArrowRight)]);
+        f.wait_frames(20);
+        assert!(f.login.remember, "still ticked");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "still saved"
+        );
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember, "Space unticks");
+    }
+
+    /// Enter on the zone list plays the Zone field: a zone typed there by hand
+    /// is played, whether the list was never moved, or was walked first and
+    /// the field typed over afterwards.
+    #[test]
+    fn enter_on_the_list_plays_the_zone_field() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem.clone());
+        f.login.server = B.into();
+        f.idle(1000);
+        f.type_text("pwForB");
+        f.login.focus_zones();
+        assert_eq!(
+            f.play(&[enter()]),
+            (B.into(), "pwForB".into()),
+            "never moved"
+        );
+
+        let mut f = Form::new(mem);
+        f.idle(1000);
+        f.type_text("pwForC");
+        f.walk_to_zone_b();
+        f.login.server = "zone-c.example:5000".into();
+        f.login.focus_zones();
+        assert_eq!(
+            f.play(&[enter()]),
+            ("zone-c.example:5000".into(), "pwForC".into()),
+            "walked, then typed over"
+        );
+    }
+
+    /// After a wrong-password refusal the box is empty and says so: the
+    /// refused password cannot go again unchanged, by Enter or by Backspace
+    /// then Enter.
+    #[test]
+    fn a_wrong_password_never_goes_again_unchanged() {
+        for keys in [vec![enter()], vec![backspace(), enter()]] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.login.error = Some("The zone refused the login: Bad password.".into());
+            f.back(WRONG);
+            assert!(f.login.password.is_empty());
+            assert!(
+                f.login
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("Wrong password")),
+                "says so first: {:?}",
+                f.login.error
+            );
+            for k in keys {
+                assert!(f.frame(&[k]).is_none());
+            }
+            sends_nothing(&mut f);
+        }
+    }
+
+    /// A store that cannot be read -- an error, or no answer at all in time --
+    /// leaves Play on the form with a message; it never sends an empty box.
+    #[test]
+    fn an_unreadable_store_sends_nothing() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", A), SAVED).expect("saved");
+        mem.lock(true);
+        let mut f = Form::new(mem.clone());
+        f.idle(600);
+        f.wait_frames(20);
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+        assert_eq!(
+            f.login.error.as_deref(),
+            Some("Couldn't read your saved password; type it")
+        );
+
+        // A store that never says whether it is there at all.
+        let (_never, rx) = std::sync::mpsc::channel();
+        let mut f = Form::new(mem);
+        f.vault = Vault::Asking(rx, f.now);
+        f.idle(600);
+        assert!(f.frame(&[enter()]).is_none(), "Play waits");
+        f.idle(HOLD_LIMIT.as_millis() as u64 + 100);
+        sends_nothing(&mut f);
+    }
+
+    /// A click on a zone row picks the zone drawn there when the player saw
+    /// it, though pings re-sorted the list before the click was read.
+    #[test]
+    fn a_click_picks_the_zone_that_was_drawn() {
+        let (mut f, _) = Form::with_both();
+        f.drawn = Some(vec![(0, A.to_string()), (1, B.to_string())]);
+        f.browser.zones.reverse();
+        assert!(f.click(Spot::Zone(1), &[]).is_none());
+        assert_eq!(f.login.server, B, "the row drawn second, now first");
+        assert_eq!(f.browser.zones[f.browser.selected].address, B);
+    }
+
+    /// The zone the player picked is the entry the saved password goes under,
+    /// even when that zone redirected the login to another server: it is the
+    /// entry they will pick next time, on the same billing network.
+    #[test]
+    fn a_redirected_login_is_saved_under_the_zone_picked() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.type_text("NewOne7");
+        assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
+        // The connection was redirected; the form, and so the save, still
+        // names zone A.
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        settle(&store, &f.login)
+            .expect("ticked, so saved")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("saved");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some("NewOne7")
+        );
+        assert_eq!(
+            mem.load(&account("Pilot", "redirected.example:5000"))
+                .expect("read"),
+            None
+        );
     }
 
     /// Keys that do not type leave the saved password as it is: Tab away
@@ -3122,7 +3409,7 @@ mod saved_password_on_the_form {
         f.filled();
         f.type_text("NewOne7");
         assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
-        f.back(WRONG);
+        // Refused: nothing is saved, and only a login the zone let in is.
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(SAVED),

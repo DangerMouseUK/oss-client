@@ -38,13 +38,11 @@ Play online:
   --password <pw>           Password. Without it, the password saved for this
                             name and zone is used; with none saved, the start-up
                             screen opens filled in for you to type it. An empty
-                            --password \"\" goes straight in with no password
+                            password is refused: the client never sends one
   --arena <name>            Arena to enter (default: any public arena)
-  --new-user                When the zone offers to create a name it does not
-                            know, say yes without asking: for scripted runs.
-                            Players are asked in a box instead, and never need
-                            this. Subgame forgets its accounts when the zone
-                            restarts, so every name is new to one just started
+  --new-user                Accepted and ignored: when a zone offers to create
+                            a name it does not know, the client always asks in
+                            a box first, with the name in it
   --ship <1-8|spec>         Ship to enter in (default spec online, 1 offline)
   --freq <n>                Team to join (in game: type =n)
   --follow <name>           Spectate, following this player
@@ -217,7 +215,16 @@ fn parse_args(
             "--assets-dir" => assets_dir = Some(PathBuf::from(value("--assets-dir")?)),
             "--server" => server = Some(value("--server")?),
             "--name" => name = Some(name_fits(value("--name")?, "--name")?),
-            "--password" => password = Some(value("--password")?),
+            "--password" => {
+                let pw = value("--password")?;
+                // The client never sends an empty password: a zone counts one
+                // as a wrong try towards its lock-out.
+                if pw.is_empty() {
+                    return Err("--password cannot be empty: the client never sends an empty                                 password"
+                        .into());
+                }
+                password = Some(pw);
+            }
             "--arena" => arena = Some(value("--arena")?),
             "--new-user" => new_user = true,
             "--freq" => {
@@ -497,8 +504,8 @@ fn parse_args(
             // looked up the one saved for that name and zone -- and stays put
             // for it to be typed when there is none. Straight in, it sent an
             // empty password unasked: a refusal at best, and a wrong try towards
-            // the zone's lock-out at worst. `--password ""` still goes straight
-            // in, for a zone that wants none.
+            // the zone's lock-out at worst. An empty `--password ""` is refused
+            // above.
             if opts.server.is_empty() {
                 app::Mode::Login(opts)
             } else if password.is_none() {
@@ -988,18 +995,13 @@ mod tests {
         assert!(matches!(&o.mode, app::Mode::Zone(z) if z.password == "pw"));
         assert!(!o.form_plays_itself);
 
-        let o = parse_args(
+        let refused = parse_args(
             ["--server", "x:1", "--name", "Bob", "--password", ""]
                 .into_iter()
                 .map(String::from),
             &MechanismRegistry::builtin(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(
-            matches!(&o.mode, app::Mode::Zone(z) if z.password.is_empty()),
-            "an empty password asked for in so many words goes straight in"
         );
+        assert!(refused.is_err(), "an empty password is refused, never sent");
 
         let o = parse("").unwrap().unwrap();
         assert!(!o.form_plays_itself, "no zone named: the form, as ever");

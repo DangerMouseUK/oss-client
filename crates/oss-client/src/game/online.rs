@@ -190,6 +190,45 @@ pub struct Online {
     redirects: u8,
 }
 
+/// The session's settings for a login with `opts`.
+///
+/// **No empty password, ever.** The start-up form refuses one before it gets
+/// here; this is the second door, for every other way in -- the command line,
+/// a redirect -- so that nothing sends a login with an empty password, which
+/// a zone counts as a wrong try towards its lock-out.
+///
+/// **The name is never created without asking.** The first login always goes
+/// without the new-name flag, whatever `--new-user` said: a zone that does not
+/// know the name says so, and the player is asked in a box, with the name in
+/// it, before the login goes again asking for it to be made. A mistyped name
+/// is not made into an account behind the player's back.
+fn session_config(
+    opts: &ServerOptions,
+    resolution: (u16, u16),
+    supplied: &Supplied,
+    redirect_id: u32,
+) -> Result<SessionConfig, String> {
+    if opts.password.is_empty() {
+        return Err("Enter your password".into());
+    }
+    Ok(SessionConfig {
+        name: opts.name.clone(),
+        password: opts.password.clone(),
+        arena: opts.arena.clone(),
+        ship: opts.ship,
+        resolution,
+        machine_id: oss_session::machine::machine_id(opts.machine_id_file.as_deref()),
+        want_lvz: true,
+        new_user: false,
+        client: supplied
+            .client
+            .clone()
+            .unwrap_or_else(|| SessionConfig::default().client),
+        redirect_id,
+        ..Default::default()
+    })
+}
+
 impl Online {
     /// The zone's address and how the session to it is encrypted.
     ///
@@ -222,24 +261,9 @@ impl Online {
         supplied: &Supplied,
         redirect_id: u32,
     ) -> Result<Self, String> {
+        let cfg = session_config(opts, resolution, supplied, redirect_id)?;
         let driver =
             UdpDriver::connect(&opts.server).map_err(|e| format!("{}: {e}", opts.server))?;
-        let cfg = SessionConfig {
-            name: opts.name.clone(),
-            password: opts.password.clone(),
-            arena: opts.arena.clone(),
-            ship: opts.ship,
-            resolution,
-            machine_id: oss_session::machine::machine_id(opts.machine_id_file.as_deref()),
-            want_lvz: true,
-            new_user: opts.new_user,
-            client: supplied
-                .client
-                .clone()
-                .unwrap_or_else(|| SessionConfig::default().client),
-            redirect_id,
-            ..Default::default()
-        };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)
@@ -894,11 +918,31 @@ mod tests {
         }
     }
 
+    /// No login is ever built with an empty password, and none asks for the
+    /// name to be made without the player being asked first.
+    #[test]
+    fn no_empty_password_and_no_name_made_unasked() {
+        let supplied = Supplied::default();
+        let mut opts = options();
+        opts.password.clear();
+        assert_eq!(
+            super::session_config(&opts, (800, 600), &supplied, 0)
+                .err()
+                .as_deref(),
+            Some("Enter your password")
+        );
+        let mut opts = options();
+        opts.new_user = true;
+        let cfg = super::session_config(&opts, (800, 600), &supplied, 0).expect("a password");
+        assert!(!cfg.new_user, "--new-user asks first, like everything else");
+        assert_eq!(cfg.password, "pw-for-tests");
+    }
+
     fn options() -> ServerOptions {
         ServerOptions {
             server: "127.0.0.1:5000".into(),
             name: "Ace".into(),
-            password: String::new(),
+            password: "pw-for-tests".into(),
             arena: None,
             ship: oss_session::SPECTATOR,
             freq: None,

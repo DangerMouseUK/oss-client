@@ -110,10 +110,11 @@ pub struct Login {
     /// "Remember password" is ticked. Unticked to begin with: remembering a
     /// password is the player's choice.
     pub remember: bool,
-    /// The account whose saved password is in the box, put there by the
-    /// store and not touched since. The first key typed into it replaces it,
-    /// as a Windows password box tabbed into does; and if the name or zone
-    /// changes, it is taken out again, since it belongs to that account only.
+    /// The account whose password is in the box, put there by the store, or
+    /// brought back with the form after a login with it, and not touched since.
+    /// The first key typed into it replaces it, as a Windows password box
+    /// tabbed into does; and if the name or zone changes, it is taken out
+    /// again, since it belongs to that account only.
     ///
     /// Kept here rather than in the screen's `Recall`, so that it comes back
     /// with the form after a login: a saved password must never go to a zone
@@ -461,21 +462,35 @@ impl Login {
     /// timed out or after the game; `wrong_password` when the zone refused it
     /// as a wrong password.
     ///
-    /// Only a wrong-password refusal, of a login made after the store had
-    /// offered the saved password for that account, closes the account to the
-    /// store on this form: a player who clears the box to try again gets an
-    /// empty box, not the saved password back. A timeout, a cancel or a lost
-    /// connection says nothing about the password, and it is offered again.
-    /// And a Remember tick carried back with the form belongs to the account
-    /// it was made for, not to the next one.
+    /// Refused as a wrong password, the box is emptied and says so: that
+    /// password can never go again unchanged, a second strike towards the
+    /// zone's lock-out. If the store had offered the saved password for that
+    /// account, the account is also closed to the store on this form, so
+    /// emptying the box does not bring it back. A timeout, a cancel or a lost
+    /// connection says nothing about the password: what was sent comes back
+    /// in the box like a saved one -- the first key replaces it, and it goes
+    /// if the name or zone changes -- and the saved password is offered again.
+    /// A Remember tick carried back with the form belongs to the account it
+    /// was made for, not to the next one.
     pub fn came_back(&mut self, wrong_password: bool) {
         let who = self.account();
-        if wrong_password
-            && let Some(who) = &who
-            && self.offered.as_ref() == Some(who)
-            && !self.closed.contains(who)
-        {
-            self.closed.push(who.clone());
+        if wrong_password {
+            if let Some(who) = &who
+                && self.offered.as_ref() == Some(who)
+                && !self.closed.contains(who)
+            {
+                self.closed.push(who.clone());
+            }
+            self.password.clear();
+            self.recalled = None;
+            self.focus_on(Field::Password);
+            self.error = Some(match self.error.take() {
+                Some(said) if said.starts_with("Wrong password") => said,
+                Some(said) => format!("Wrong password. {said}"),
+                None => "Wrong password".into(),
+            });
+        } else if !self.password.is_empty() {
+            self.recalled.clone_from(&who);
         }
         self.remember_for = if self.remember { who } else { None };
     }
@@ -602,11 +617,10 @@ impl Login {
                 Some(KeyCode::KeyS) if self.focused() == Field::Ship => {
                     self.ship = SPECTATOR;
                 }
-                // The tickbox: Space, as any tickbox, or Left/Right as the ship
-                // line changes. Enter still plays, as it does on every line.
-                Some(KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight)
-                    if self.focused() == Field::Remember =>
-                {
+                // The tickbox: Space, as any tickbox, and nothing else -- unticking
+                // deletes the saved password, so only a deliberate key does it.
+                // Enter still plays, as it does on every line.
+                Some(KeyCode::Space) if self.focused() == Field::Remember => {
                     self.toggle_remember();
                 }
                 Some(KeyCode::Escape) => return Some(Choice::Quit),

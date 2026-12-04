@@ -216,6 +216,10 @@ pub struct Prompt {
     pub error: Option<String>,
     /// Where everything was drawn last frame, so a click finds it.
     spots: Vec<(Rect, Spot)>,
+    /// Nothing has been answered yet: the frame the box appears in. Keys from
+    /// that frame were pressed for the screen beneath it -- an Enter still down
+    /// from Play -- and are not an answer to a question not yet seen.
+    fresh: bool,
 }
 
 impl fmt::Debug for Prompt {
@@ -266,6 +270,7 @@ impl Prompt {
             no: "Esc = No",
             error: None,
             spots: Vec::new(),
+            fresh: true,
         }
     }
 
@@ -308,6 +313,7 @@ impl Prompt {
             no: "Esc = Disconnect from server",
             error: None,
             spots: Vec::new(),
+            fresh: true,
         };
         p.focus = p.find(EMAIL);
         p
@@ -372,6 +378,9 @@ impl Prompt {
     /// question, which has nothing to type in, also takes Y and N, as the
     /// buttons of the Windows message box it copies do.
     pub fn input(&mut self, strokes: &[Stroke], shift: bool) -> Option<Answer> {
+        if std::mem::take(&mut self.fresh) {
+            return None;
+        }
         for stroke in strokes {
             if self.kind == Kind::NewAccount && !stroke.repeat {
                 match stroke.text.map(|c| c.to_ascii_lowercase()) {
@@ -692,6 +701,27 @@ fn looks_like_email(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The box as it is once it has been on screen for a frame: keys from the
+    /// frame it appears in are not answers.
+    fn shown(mut p: Prompt) -> Prompt {
+        assert_eq!(p.input(&[], false), None);
+        p
+    }
+
+    /// Keys from the frame the box appears in -- an Enter, a Y, still down
+    /// from the screen beneath -- answer nothing; from the next frame they do.
+    #[test]
+    fn the_box_ignores_keys_from_its_first_frame() {
+        use winit::keyboard::KeyCode;
+        let mut p = Prompt::new_account(None);
+        let yes = [Stroke::press(KeyCode::KeyY).typing('y')];
+        assert_eq!(p.input(&[Stroke::press(KeyCode::Enter)], false), None);
+        assert_eq!(p.input(&yes, false), Some(Answer::Create));
+
+        let mut p = Prompt::new_account(None);
+        assert_eq!(p.input(&yes, false), None, "the first frame");
+    }
+
     fn typed(s: &str) -> Vec<Stroke> {
         s.chars().map(Stroke::text).collect()
     }
@@ -761,7 +791,7 @@ mod tests {
             (KeyCode::NumpadEnter, Answer::Create),
             (KeyCode::Escape, Answer::Cancel),
         ] {
-            let mut p = Prompt::new_account(None);
+            let mut p = shown(Prompt::new_account(None));
             assert_eq!(p.input(&keys(&[k]), false), Some(want));
         }
         for (s, want) in [
@@ -770,10 +800,10 @@ mod tests {
             ("n", Answer::Cancel),
             ("N", Answer::Cancel),
         ] {
-            let mut p = Prompt::new_account(None);
+            let mut p = shown(Prompt::new_account(None));
             assert_eq!(p.input(&typed(s), false), Some(want), "{s}");
         }
-        let mut p = Prompt::new_account(None);
+        let mut p = shown(Prompt::new_account(None));
         assert_eq!(p.input(&typed("q"), false), None, "any other key waits");
     }
 
@@ -782,7 +812,7 @@ mod tests {
     /// by hand because drawing needs a window.
     #[test]
     fn the_pointer_can_answer_both_ways() {
-        let mut p = Prompt::new_account(None);
+        let mut p = shown(Prompt::new_account(None));
         p.spots = vec![
             (Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes),
             (Rect::new(50.0, 20.0, 40.0, 13.0), Spot::No),
@@ -827,7 +857,7 @@ mod tests {
     /// Text is trimmed, and every answer lands in its own field.
     #[test]
     fn the_whole_form_fills_from_the_keyboard() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         let tab = keys(&[KeyCode::Tab]);
         let right = keys(&[KeyCode::ArrowRight]);
         p.input(&typed("ada@example.org "), false);
@@ -869,7 +899,7 @@ mod tests {
     /// an answer are stopped at.
     #[test]
     fn tab_and_the_arrows_move_between_answers() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.input(&keys(&[KeyCode::ArrowUp]), false);
         assert_eq!(focused(&p), SEX, "back from the first goes to the last");
         p.input(&keys(&[KeyCode::Tab]), false);
@@ -884,7 +914,7 @@ mod tests {
     /// one, the form is refused with the reason and the e-mail line picked.
     #[test]
     fn a_missing_or_odd_email_is_refused() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.input(&keys(&[KeyCode::Tab]), false);
         assert_eq!(p.input(&keys(&[KeyCode::Enter]), false), None);
         assert!(p.error.as_deref().is_some_and(|e| e.contains("required")));
@@ -903,7 +933,7 @@ mod tests {
     /// every other answer as not given.
     #[test]
     fn only_the_email_is_required() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.input(&typed("a@b.co"), false);
         assert_eq!(
             p.input(&keys(&[KeyCode::Enter]), false),
@@ -934,7 +964,7 @@ mod tests {
     /// one, clear the other, and stay chosen.
     #[test]
     fn ticks_toggle_and_round_buttons_choose_one() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.focus = p.find(CONNECT_FROM);
         p.input(&space(), false);
         p.input(&keys(&[KeyCode::ArrowRight]), false);
@@ -956,7 +986,7 @@ mod tests {
     /// A held Space does not flicker a tick box on and off.
     #[test]
     fn a_held_space_ticks_once() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.focus = p.find(CONNECT_FROM);
         let held = Stroke {
             key: Some(KeyCode::Space),
@@ -971,7 +1001,7 @@ mod tests {
     /// Space is a space in a text field: real names have them.
     #[test]
     fn space_types_in_a_field() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.focus = p.find(REAL_NAME);
         p.input(&typed("Ada"), false);
         p.input(&space(), false);
@@ -983,7 +1013,7 @@ mod tests {
     /// sent as 0, "not given".
     #[test]
     fn age_is_a_number_that_fits_a_byte() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.input(&typed("a@b.co"), false);
         p.focus = p.find(SEX);
         p.input(&space(), false);
@@ -1004,7 +1034,7 @@ mod tests {
     /// off unseen.
     #[test]
     fn the_form_fields_stop_at_the_wire_lengths() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         for (label, max) in [
             (EMAIL, EMAIL_MAX),
             (REAL_NAME, REAL_NAME_MAX),
@@ -1021,7 +1051,7 @@ mod tests {
     /// Continuum's words. There is no third way out.
     #[test]
     fn escape_disconnects() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         assert_eq!(p.no, "Esc = Disconnect from server");
         p.input(&typed("a@b.co"), false);
         assert_eq!(
@@ -1035,7 +1065,7 @@ mod tests {
     /// answers.
     #[test]
     fn the_pointer_can_fill_and_answer_the_form() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         let (email, from, sex) = (p.find(EMAIL), p.find(CONNECT_FROM), p.find(SEX));
         p.spots = vec![
             (Rect::new(0.0, 0.0, 300.0, 13.0), Spot::Line(email)),
@@ -1086,7 +1116,7 @@ mod tests {
     /// What a player types into the form is never printed by a log line.
     #[test]
     fn the_box_cannot_print_what_was_typed_into_it() {
-        let mut p = Prompt::registration();
+        let mut p = shown(Prompt::registration());
         p.input(&typed("ada@lovelace.org"), false);
         assert!(!format!("{p:?}").contains("lovelace"));
         let form = Answer::Send(RegistrationForm {

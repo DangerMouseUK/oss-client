@@ -303,10 +303,16 @@ impl ZoneBrowser {
                 Some(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::PageUp | KeyCode::PageDown)
             )
         });
-        let follow = match self.input(strokes) {
-            Some(BrowserChoice::Pick(address)) => Some(address),
-            _ if walked => self.zones.get(self.selected).map(|z| z.address.clone()),
-            _ => None,
+        // Enter plays the Zone field as it stands: every row the player walks
+        // to or clicks is written there as they go, so it is what they chose,
+        // and a zone typed there by hand -- which the highlight, resting on
+        // the busiest row until the player moves it, knows nothing of -- is
+        // played rather than replaced by the highlighted row.
+        let _ = self.input(strokes);
+        let follow = if walked {
+            self.zones.get(self.selected).map(|z| z.address.clone())
+        } else {
+            None
         };
         if let Some(address) = follow {
             login.server = address;
@@ -449,29 +455,22 @@ mod tests {
         assert_eq!(l.password, "saved-for-tests", "and so is its password");
         assert!(l.remember);
 
-        // Enter on another zone in the list picks it and plays in one frame.
-        // The password in the box was saved for the zone in the field, and must
-        // not go to the one just picked.
+        // Enter on the list with the highlight on another row the player never
+        // walked to plays the Zone field, with its own saved password: the
+        // highlight rests on the busiest zone until the player moves it.
         l.focus_zones();
         b.selected = 0;
         let enter = keys(&[KeyCode::Enter]);
         b.form_keys(&mut l, &enter);
-        assert_eq!(l.server, "127.0.0.1:6000", "picked");
-        let Some(Choice::Connect(_)) = l.input(&enter, false) else {
+        assert_eq!(l.server, "127.0.0.1:5000", "the field, not the highlight");
+        let Some(Choice::Connect(o)) = l.input(&enter, false) else {
             panic!("Enter plays");
         };
-        assert!(
-            recall.follow(&mut l),
-            "the other zone's password is taken out"
-        );
-        let Some(Choice::Connect(o)) = l.play() else {
-            panic!("and Play is made again");
-        };
+        assert!(!recall.follow(&mut l), "nothing to take out");
         assert_eq!(
             (o.server.as_str(), o.password.as_str()),
-            ("127.0.0.1:6000", "")
+            ("127.0.0.1:5000", "saved-for-tests")
         );
-        assert!(!l.remember);
 
         // Walking the list is choosing a zone, and does move the field.
         l.server = "127.0.0.1:5000".into();

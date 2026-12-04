@@ -191,6 +191,10 @@ pub fn settle(store: &Arc<dyn PasswordStore>, login: &Login) -> Option<Receiver<
     }))
 }
 
+/// The store's answer for one account: its saved password or none, or `Err`
+/// when it could not be read.
+type Answer = Result<Option<String>, ()>;
+
 /// Fills in a saved password on the start-up screen.
 ///
 /// What the box holds and why lives on the [`Login`], which goes with the form
@@ -203,7 +207,9 @@ pub struct Recall {
     /// The account last asked about, so it is asked once.
     asked: Option<String>,
     /// An answer on its way.
-    pending: Option<(String, Receiver<Option<String>>)>,
+    pending: Option<(String, Receiver<Answer>)>,
+    /// An account the store could not be read for, this time it was asked.
+    unreadable: Option<String>,
     /// The store's answer for an account: its saved password, or none.
     found: Option<(String, Option<String>)>,
     /// Since when the password box has stood empty with no key going into it.
@@ -220,8 +226,12 @@ impl Recall {
 
         if let Some((asked_for, rx)) = &self.pending {
             match rx.try_recv() {
-                Ok(found) => {
+                Ok(Ok(found)) => {
                     self.found = Some((asked_for.clone(), found));
+                    self.pending = None;
+                }
+                Ok(Err(())) => {
+                    self.unreadable = Some(asked_for.clone());
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => self.pending = None,
@@ -280,13 +290,9 @@ impl Recall {
         let (tx, rx) = mpsc::channel();
         let asking = who.clone();
         in_background(store, move |s| {
-            let found = match s.load(&asking) {
-                Ok(found) => found,
-                Err(e) => {
-                    log::info!("couldn't read a saved password for {asking}: {e}");
-                    None
-                }
-            };
+            let found = s.load(&asking).map_err(|e| {
+                log::info!("couldn't read a saved password for {asking}: {e}");
+            });
             let _ = tx.send(found);
         });
         self.pending = Some((who, rx));
@@ -359,6 +365,15 @@ impl Recall {
         (self.asked.as_ref() == Some(&who) && !answering).then_some(false)
     }
 
+    /// Whether the store answered the account the form names now with an
+    /// error rather than a saved password or none. A Play with the box still
+    /// empty says so, rather than that nothing was saved.
+    pub fn unreadable(&self, login: &Login) -> bool {
+        login
+            .account()
+            .is_some_and(|who| self.unreadable.as_ref() == Some(&who))
+    }
+
     /// Whether the store is still looking something up.
     #[cfg(test)]
     pub fn looking(&self) -> bool {
@@ -379,8 +394,8 @@ pub const HOLD_LIMIT: Duration = Duration::from_secs(8);
 /// What to do with a Play once the store has said there is no saved password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IfNone {
-    /// Connect with the box as it is. The player pressed Play themself, so an
-    /// empty password is what they asked for.
+    /// Go ahead with the form as it is, as the player pressed Play themself.
+    /// An empty box is then refused by the form, which never sends one.
     Play,
     /// Stay on the form with the password box waiting. Nobody pressed anything:
     /// the command line named a zone and no password, and sending an empty one
