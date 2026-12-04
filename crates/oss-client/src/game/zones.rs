@@ -297,6 +297,13 @@ impl ZoneBrowser {
     /// out a saved password filled in for the old one: the password vanished
     /// from the screen while the player was only pressing Tab.
     pub fn form_keys(&mut self, login: &mut Login, strokes: &[Stroke]) {
+        // Enter plays: keys after it in the same frame were not part of
+        // choosing the zone it played.
+        let upto = strokes
+            .iter()
+            .position(|s| matches!(s.key, Some(KeyCode::Enter | KeyCode::NumpadEnter)))
+            .unwrap_or(strokes.len());
+        let strokes = &strokes[..upto];
         let walked = strokes.iter().any(|s| {
             matches!(
                 s.key,

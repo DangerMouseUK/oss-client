@@ -467,7 +467,7 @@ impl Online {
                     server,
                     arena,
                     login_id,
-                } if self.reach.is_some() => {
+                } if self.may_follow_redirect() => {
                     redirect = Some((server.clone(), arena.clone(), *login_id));
                     break;
                 }
@@ -674,6 +674,14 @@ impl Online {
             let _ = d.send_pending(&mut self.session);
         }
         out
+    }
+
+    /// Whether a redirect may be followed now: only by a connection that can
+    /// reach zones, and never once the login has been refused or the
+    /// connection has failed -- following it would send the refused password
+    /// to another server, a wrong try there too.
+    fn may_follow_redirect(&self) -> bool {
+        self.reach.is_some() && self.refused.is_none() && self.error.is_none()
     }
 
     /// Connects to the zone a redirect named, as the player who reached this one,
@@ -925,6 +933,20 @@ mod tests {
                 continuum: None,
             }
         }
+    }
+
+    /// A login the zone refused is never carried on to another server by a
+    /// redirect arriving with or after the refusal.
+    #[test]
+    fn no_redirect_is_followed_after_a_refusal() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        assert!(net.may_follow_redirect());
+        net.refused = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
+        assert!(!net.may_follow_redirect(), "refused");
+        net.refused = None;
+        net.error = Some("lost".into());
+        assert!(!net.may_follow_redirect(), "failed");
     }
 
     /// No login is ever built with an empty password, and none asks for the

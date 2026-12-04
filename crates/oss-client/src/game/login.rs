@@ -475,10 +475,11 @@ impl Login {
     ///
     /// Refused as a wrong password, the box is emptied and says so: that
     /// password can never go again unchanged, a second strike towards the
-    /// zone's lock-out. If the store had offered the saved password for that
-    /// account, the account is also closed to the store on this form, so
-    /// emptying the box does not bring it back; and if what was refused was
-    /// that saved password itself, untouched, it is deleted from the store. A timeout, a cancel or a lost
+    /// zone's lock-out. The account is closed to the store on this form, so
+    /// the saved password is not offered in its place -- it may be the very
+    /// password just refused, typed before the store had looked -- and if
+    /// what was refused was the saved password itself, untouched, it is
+    /// deleted from the store. A timeout, a cancel or a lost
     /// connection says nothing about the password: what was sent comes back
     /// in the box like a saved one -- the first key replaces it, and it goes
     /// if the name or zone changes -- and the saved password is offered again.
@@ -488,7 +489,6 @@ impl Login {
         let who = self.account();
         if wrong_password {
             if let Some(who) = &who
-                && self.offered.as_ref() == Some(who)
                 && !self.closed.contains(who)
             {
                 self.closed.push(who.clone());

@@ -1930,15 +1930,11 @@ fn form_frame(
         now,
     } = input;
     login.set_vault(vault.store().is_some());
+    // A password filled in or brought back for one name and zone leaves when
+    // they change, whether or not this machine has a password store.
+    recall.follow(login);
     if let Some(store) = vault.store() {
         recall.tick(login, &store, now);
-    }
-    // The list owns Up/Down and the rest of its keys while it has the focus.
-    // Whichever row they walk to fills in the Zone field; a key that only
-    // passes through the list, Tab above all, leaves the field alone. Enter
-    // and Esc belong to the screen, and the form below answers them.
-    if login.focused() == crate::game::login::Field::Zones {
-        browser.form_keys(login, strokes);
     }
     match pointed {
         Some(Spot::Field(field)) => {
@@ -1980,6 +1976,16 @@ fn form_frame(
         | Some(Spot::Options)
         | Some(Spot::Sandbox)
         | None => {}
+    }
+    // The click first, then the list's keys: a click acts on the form the
+    // player saw, so unticking Remember in the frame a key walks the list
+    // deletes the password of the zone the tick was shown for.
+    // The list owns Up/Down and the rest of its keys while it has the focus.
+    // Whichever row they walk to fills in the Zone field; a key that only
+    // passes through the list, Tab above all, leaves the field alone. Enter
+    // and Esc belong to the screen, and the form below answers them.
+    if login.focused() == crate::game::login::Field::Zones {
+        browser.form_keys(login, strokes);
     }
     let mut choice = match pointed {
         // The four that are choices rather than changes go through the
@@ -2753,7 +2759,7 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// A login made before the store had answered, refused: clearing the
+    /// A login made before the store had answered, that timed out: clearing the
     /// box still brings the saved password. Typed before the store looked;
     /// and a store that answered only after Play gave up waiting for it.
     #[test]
@@ -2761,7 +2767,9 @@ mod saved_password_on_the_form {
         let (mut f, _) = Form::with_both();
         f.type_text("wrong");
         assert_eq!(f.play(&[enter()]), (A.into(), "wrong".into()));
-        f.back(WRONG);
+        // Timed out: says nothing about the password. (Refused as wrong, the
+        // saved password is not offered in its place.)
+        f.back(None);
         f.hold_backspace(8);
         f.filled();
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
@@ -3135,9 +3143,10 @@ mod saved_password_on_the_form {
         assert_eq!(f.browser.zones[f.browser.selected].address, B);
     }
 
-    /// The zone the player picked is the entry the saved password goes under,
-    /// even when that zone redirected the login to another server: it is the
-    /// entry they will pick next time, on the same billing network.
+    /// Pins the rule rather than guarding a code path: the save reads only the
+    /// form, which a redirect never changes, so the password goes under the
+    /// zone the player picked -- the entry they will pick next time, on the
+    /// same billing network -- and never under the address redirected to.
     #[test]
     fn a_redirected_login_is_saved_under_the_zone_picked() {
         let (mut f, mem) = Form::with_both();
@@ -3160,6 +3169,83 @@ mod saved_password_on_the_form {
                 .expect("read"),
             None
         );
+    }
+
+    /// A password typed before the store had looked, refused as wrong: the
+    /// saved password -- perhaps that very one -- is not offered in its place,
+    /// and Enter sends nothing.
+    #[test]
+    fn any_wrong_password_refusal_closes_the_saved_one() {
+        let (mut f, _) = Form::with_both();
+        f.type_text(SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+        f.wait_frames(60);
+        assert!(f.login.password.is_empty(), "not refilled");
+    }
+
+    /// Enter and then a key that walks the list, in one frame: the Zone field
+    /// as it was is played, not a row walked to after the Enter.
+    #[test]
+    fn keys_after_enter_on_the_list_choose_nothing() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem);
+        f.login.server = "zone-c.example:5000".into();
+        f.idle(1000);
+        f.type_text("pwForC");
+        f.login.focus_zones();
+        let choice = f.frame(&[enter(), Stroke::press(KeyCode::ArrowDown)]);
+        match choice {
+            Some(Choice::Connect(o)) => {
+                assert_eq!(
+                    (o.server.as_str(), o.password.as_str()),
+                    ("zone-c.example:5000", "pwForC")
+                );
+            }
+            _ => panic!("Play should connect"),
+        }
+    }
+
+    /// Walking the list and clicking Remember's box in one frame unticks the
+    /// zone the tick was shown for: its saved password goes, the other stays.
+    #[test]
+    fn an_untick_belongs_to_the_zone_it_was_shown_for() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.login.focus_zones();
+        f.click(
+            Spot::Field(Field::Remember),
+            &[Stroke::press(KeyCode::ArrowDown)],
+        );
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read"),
+            None,
+            "A's went"
+        );
+        assert_eq!(
+            mem.load(&account("Pilot", B)).expect("read").as_deref(),
+            Some(SAVED_B),
+            "B's stays"
+        );
+    }
+
+    /// With no password store on the machine, a password brought back with
+    /// the form still leaves when the zone changes.
+    #[test]
+    fn with_no_store_a_returned_password_leaves_on_a_zone_change() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem);
+        f.vault = Vault::None;
+        f.type_text("abc");
+        assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
+        f.back(None);
+        assert_eq!(f.login.password, "abc");
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        assert!(f.login.password.is_empty());
     }
 
     /// Keys that do not type leave the saved password as it is: Tab away
