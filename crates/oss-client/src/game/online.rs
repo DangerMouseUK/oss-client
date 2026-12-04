@@ -146,6 +146,10 @@ pub struct Online {
     pub status: String,
     /// Set when the session failed or closed.
     pub error: Option<String>,
+    /// The code the zone refused the login with, when it refused it: what the
+    /// start-up form needs to know of a refusal, beside the words in
+    /// [`Online::error`].
+    pub refused: Option<u8>,
     /// The zone does not know the name and offers to create it: the name, and
     /// anything the zone said with the offer. The connection is still open,
     /// waiting for [`Online::create_account`] or a disconnect. Held here rather
@@ -307,6 +311,7 @@ impl Online {
             status: format!("Connecting to {}...", opts.server),
             error: None,
             new_account: None,
+            refused: None,
             registration: false,
             freq: opts.freq,
             follow: opts.follow.clone(),
@@ -352,6 +357,7 @@ impl Online {
             ),
             error: None,
             new_account: None,
+            refused: None,
             registration: false,
             freq: None,
             follow: recorder,
@@ -478,6 +484,7 @@ impl Online {
                     zone_text,
                 } => {
                     log::info!("login refused, code {code:#04x}: {message}");
+                    self.refused = Some(*code);
                     // The zone's own words, when it sent some, are what to read:
                     // they say why and for how long, which a code cannot. Ours
                     // would only talk over them -- "busy" beside "try again in a

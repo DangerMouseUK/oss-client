@@ -329,8 +329,8 @@ struct App {
     /// when the connection moves to another zone.
     titled: Option<String>,
     /// The modifier keys as the window last reported them. It reports them on
-    /// gaining focus too, so a key already down then is known, which the
-    /// client's own table of held keys cannot know.
+    /// gaining focus too, and leaves out the Ctrl that Windows makes up for
+    /// AltGr, so this is what the login form's shortcut rule trusts.
     modifiers: winit::keyboard::ModifiersState,
 }
 
@@ -488,7 +488,7 @@ impl App {
             }
         };
         login.error = None;
-        let recall = back_on_the_form(&mut login, true);
+        let recall = back_on_the_form(&mut login, None);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
         run.screen = Screen::Login(Box::new(LoginScreen {
             login,
@@ -667,6 +667,7 @@ impl ApplicationHandler for App {
         if self.running.is_none() {
             return;
         }
+        note_modifiers(&mut self.modifiers, &event);
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(run) = self.running.as_mut() {
@@ -680,7 +681,6 @@ impl ApplicationHandler for App {
                     run.renderer.resize(size.width, size.height);
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => self.input.clear(),
             WindowEvent::Focused(true) => {
                 if let Some(Running {
@@ -712,10 +712,14 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
+                let on_a_form = self
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.screen, Screen::Login(_) | Screen::Connecting(_)));
                 let text = typed_text(
                     event.text.as_deref().unwrap_or(""),
                     self.modifiers,
-                    &self.input,
+                    on_a_form,
                 );
                 self.input.window_key(
                     code,
@@ -1084,14 +1088,18 @@ impl App {
                     unreachable!()
                 };
                 let Connecting {
-                    art, atlas, login, ..
+                    art,
+                    atlas,
+                    login,
+                    net,
+                    ..
                 } = *conn;
                 match (login, failed) {
                     (Some(mut login), err) => {
                         login.error = err.or(give_up);
                         // Did not get in: a saved password offered for this
                         // name and zone is not offered again on this form.
-                        let recall = back_on_the_form(&mut login, false);
+                        let recall = back_on_the_form(&mut login, net.refused);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -2041,30 +2049,44 @@ fn form_frame(
 /// The form comes back after a login made from it: what it carries is
 /// brought up to date ([`Login::came_back`]), and the screen's link to the
 /// password store starts afresh. Both places the form comes back go through
-/// here.
-fn back_on_the_form(login: &mut Login, got_in: bool) -> remember::Recall {
-    login.came_back(got_in);
+/// here: from the game with no refusal, and from a login that did not get in
+/// with the code the zone refused it with, if it refused it.
+///
+/// Only [`login_code::BAD_PASSWORD`](oss_proto::s2c::login_code::BAD_PASSWORD)
+/// says the password was wrong. A zone that has locked a name out after too
+/// many wrong passwords refuses every later login the same way, the right
+/// password included (SSC answers "busy" with its own words), so that proves
+/// nothing about this one; nor does any other code, a timeout or a cancel.
+fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall {
+    login.came_back(refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD));
     remember::Recall::default()
 }
 
-/// The text a key typed, from what the window reported and the modifier keys
-/// down: the window's own report, which it also makes on gaining focus, and
-/// the keys this client saw go down.
-fn typed_text<'a>(
-    text: &'a str,
-    modifiers: winit::keyboard::ModifiersState,
-    input: &InputState,
-) -> &'a str {
-    let held = |k| input.held(k);
-    // Right Alt counts on Windows only: there AltGr is reported as Ctrl and
-    // Alt together, held down when the window gains focus with it down, and
-    // without it a held AltGr would look like Ctrl alone. On Linux Right Alt
-    // is usually AltGr itself and must not count as Alt.
+/// Keeps `modifiers` as the window reports them.
+fn note_modifiers(modifiers: &mut winit::keyboard::ModifiersState, event: &WindowEvent) {
+    if let WindowEvent::ModifiersChanged(m) = event {
+        *modifiers = m.state();
+    }
+}
+
+/// The text a key typed, as the screen showing receives it.
+///
+/// On the start-up form and the connecting screen's boxes a shortcut types
+/// nothing ([`key_text`]), judged by the modifiers the window reports: they
+/// are refreshed when the window gains focus, and on Windows they leave out the
+/// Ctrl made up for AltGr, which the client's own table of held keys can keep
+/// as held long after. Everywhere else -- the game, its chat above all -- the
+/// text goes through exactly as the window sent it: holding Alt for the big
+/// radar while typing a line still types.
+fn typed_text(text: &str, modifiers: winit::keyboard::ModifiersState, on_a_form: bool) -> &str {
+    if !on_a_form {
+        return text;
+    }
     key_text(
         text,
-        modifiers.control_key() || input.ctrl(),
-        modifiers.alt_key() || held(KeyCode::AltLeft) || (cfg!(windows) && held(KeyCode::AltRight)),
-        modifiers.super_key() || held(KeyCode::SuperLeft) || held(KeyCode::SuperRight),
+        modifiers.control_key(),
+        modifiers.alt_key(),
+        modifiers.super_key(),
     )
 }
 
@@ -2327,6 +2349,8 @@ mod saved_password_on_the_form {
     const B: &str = "zone-b.example:5000";
     const SAVED: &str = "Invented12";
     const SAVED_B: &str = "InventedB9";
+    /// The zone's refusal of a wrong password.
+    const WRONG: Option<u8> = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
 
     /// A store whose answers wait until the test lets them go, so the answer
     /// can be made to arrive in a chosen frame. Saving and forgetting do not
@@ -2592,8 +2616,10 @@ mod saved_password_on_the_form {
         }
 
         /// The form back after that login, as the app rebuilds it.
-        fn back(&mut self, got_in: bool) {
-            self.recall = back_on_the_form(&mut self.login, got_in);
+        /// `refused`: the code the zone refused the login with, or none when
+        /// it did not refuse it (a timeout, a cancel, back from the game).
+        fn back(&mut self, refused: Option<u8>) {
+            self.recall = back_on_the_form(&mut self.login, refused);
             self.hold = None;
         }
     }
@@ -2639,15 +2665,15 @@ mod saved_password_on_the_form {
     /// out and zone B's looked up.
     #[test]
     fn a_saved_password_never_follows_the_form_to_another_zone() {
-        for got_in in [false, true] {
+        for refused in [WRONG, None] {
             let (mut f, _) = Form::with_both();
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-            f.back(got_in);
+            f.back(refused);
             assert_eq!(f.login.password, SAVED, "back with what was sent");
             f.walk_to_zone_b();
             f.frame(&[]);
-            assert_ne!(f.login.password, SAVED, "got in: {got_in}");
+            assert_ne!(f.login.password, SAVED, "refused: {refused:?}");
             f.until(|l| l.recalled.is_some());
             assert_eq!(f.play(&[enter()]), (B.into(), SAVED_B.into()));
         }
@@ -2661,7 +2687,7 @@ mod saved_password_on_the_form {
         let (mut f, _) = Form::with_both();
         f.type_text("wrong");
         assert_eq!(f.play(&[enter()]), (A.into(), "wrong".into()));
-        f.back(false);
+        f.back(WRONG);
         f.hold_backspace(8);
         f.filled();
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
@@ -2679,7 +2705,7 @@ mod saved_password_on_the_form {
         f.idle(HOLD_LIMIT.as_millis() as u64 - 100);
         let (zone, sent) = f.play(&[]);
         assert_eq!((zone.as_str(), sent.as_str()), (A, ""), "gave up waiting");
-        f.back(false);
+        f.back(WRONG);
         gated.open();
         f.filled();
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
@@ -2692,19 +2718,52 @@ mod saved_password_on_the_form {
         let (mut f, mem) = Form::with_both();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-        f.back(false);
+        f.back(WRONG);
         f.type_text("x");
         assert_eq!(f.login.password, "x");
 
         let (mut f, _) = Form::new_with(mem);
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-        f.back(false);
+        f.back(WRONG);
         f.frame(&[backspace()]);
         assert!(f.login.password.is_empty(), "one Backspace empties it");
         f.idle(2000);
         assert!(f.login.password.is_empty(), "and it stays empty");
         assert_eq!(f.recall.answer_for(&f.login), Some(false));
+    }
+
+    /// A login made with the saved password that timed out, was cancelled,
+    /// lost its connection, or was refused for any reason but a wrong password
+    /// -- a lock-out included -- proves nothing about the password: emptied,
+    /// the box gets it back. Only a wrong-password refusal closes it.
+    #[test]
+    fn only_a_wrong_password_stops_the_saved_one_being_offered() {
+        use oss_proto::s2c::login_code;
+        for refused in [
+            None,
+            Some(login_code::SERVER_BUSY),
+            Some(login_code::LOCKED),
+            Some(login_code::FULL),
+        ] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back(refused);
+            f.frame(&[backspace()]);
+            assert!(f.login.password.is_empty());
+            f.until(|l| !l.password.is_empty());
+            assert_eq!(f.login.password, SAVED, "refused: {refused:?}");
+        }
+
+        // A wrong-password refusal does: emptied, the box stays empty.
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(Some(login_code::BAD_PASSWORD));
+        f.frame(&[backspace()]);
+        f.idle(2000);
+        assert!(f.login.password.is_empty(), "not offered again");
     }
 
     /// Keys that do not type leave the saved password as it is: Tab away
@@ -2754,49 +2813,69 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// The rule is fed from the window's own report of the modifiers, which
-    /// it also makes on gaining focus, and from the keys seen going down.
+    /// On the form the rule is fed from the window's report of the modifiers
+    /// only: a key the client's own table still thinks is down -- Windows'
+    /// made-up Ctrl for AltGr, after the window regains focus -- blocks nothing.
     #[test]
-    fn a_shortcut_types_nothing_from_either_source() {
+    fn on_the_form_a_shortcut_is_judged_by_the_windows_report() {
+        use winit::keyboard::ModifiersState;
+        assert_eq!(typed_text("v", ModifiersState::empty(), true), "v");
+        assert_eq!(typed_text("v", ModifiersState::CONTROL, true), "");
+        assert_eq!(typed_text("v", ModifiersState::SUPER, true), "");
+        let alt = typed_text("v", ModifiersState::ALT, true);
+        if cfg!(target_os = "macos") {
+            assert_eq!(alt, "v", "Option types");
+        } else {
+            assert_eq!(alt, "", "Alt+V is a shortcut");
+        }
+    }
+
+    /// In the game, and so in its chat, every key types what the window says,
+    /// whatever is held: holding Alt for the big radar, or Ctrl, while typing
+    /// a line still types it, as it always has. Through the client's own input,
+    /// as the chat reads it.
+    #[test]
+    fn in_the_game_every_key_types_as_before() {
         use crate::game::input::Bindings;
         use winit::keyboard::ModifiersState;
-        let none = InputState::new(Bindings::default());
-        assert_eq!(typed_text("v", ModifiersState::empty(), &none), "v");
-        assert_eq!(typed_text("v", ModifiersState::CONTROL, &none), "");
-        assert_eq!(typed_text("v", ModifiersState::SUPER, &none), "");
-        let mut ctrl = InputState::new(Bindings::default());
-        ctrl.key(KeyCode::ControlLeft, true);
-        assert_eq!(typed_text("v", ModifiersState::empty(), &ctrl), "");
+        for held in [
+            ModifiersState::ALT,
+            ModifiersState::CONTROL,
+            ModifiersState::SUPER,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        ] {
+            assert_eq!(typed_text("v", held, false), "v", "{held:?}");
+            let mut input = InputState::new(Bindings::default());
+            input.window_key(Some(KeyCode::AltLeft), "", true, false, false);
+            input.window_key(
+                Some(KeyCode::KeyV),
+                typed_text("v", held, false),
+                true,
+                false,
+                false,
+            );
+            let typed: Vec<char> = input.take_strokes().iter().filter_map(|s| s.text).collect();
+            assert_eq!(typed, ['v'], "{held:?}");
+        }
+    }
 
-        // Alt, from either source; and Right Alt alone, which is AltGr on
-        // Linux and plain Alt on Windows.
-        let alt = typed_text("v", ModifiersState::ALT, &none);
-        let mut left_alt = InputState::new(Bindings::default());
-        left_alt.key(KeyCode::AltLeft, true);
-        let held_left = typed_text("v", ModifiersState::empty(), &left_alt);
-        let mut right_alt = InputState::new(Bindings::default());
-        right_alt.key(KeyCode::AltRight, true);
-        let held_right = typed_text("v", ModifiersState::empty(), &right_alt);
-        if cfg!(target_os = "macos") {
-            assert_eq!((alt, held_left), ("v", "v"), "Option types");
-        } else {
-            assert_eq!((alt, held_left), ("", ""), "Alt+V is a shortcut");
-        }
-        if cfg!(windows) {
-            assert_eq!(held_right, "", "Right Alt alone is Alt on Windows");
-        } else {
-            assert_eq!(held_right, "v", "Right Alt alone is AltGr on Linux");
-        }
-
-        // Windows, AltGr already down when the window gained focus: the
-        // window reports it as left Ctrl and right Alt held, and no modifiers.
-        let mut altgr = InputState::new(Bindings::default());
-        altgr.key(KeyCode::ControlLeft, true);
-        altgr.key(KeyCode::AltRight, true);
-        let euro = typed_text("\u{20ac}", ModifiersState::empty(), &altgr);
-        if cfg!(windows) {
-            assert_eq!(euro, "\u{20ac}", "AltGr types");
-        }
+    /// The window's report of the modifiers is what is kept.
+    #[test]
+    fn the_windows_modifier_report_is_kept() {
+        use winit::keyboard::ModifiersState;
+        let mut kept = ModifiersState::empty();
+        note_modifiers(
+            &mut kept,
+            &WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
+        );
+        assert_eq!(kept, ModifiersState::CONTROL);
+        note_modifiers(&mut kept, &WindowEvent::Focused(true));
+        assert_eq!(kept, ModifiersState::CONTROL, "other events leave it");
+        note_modifiers(
+            &mut kept,
+            &WindowEvent::ModifiersChanged(ModifiersState::empty().into()),
+        );
+        assert_eq!(kept, ModifiersState::empty());
     }
 
     /// A Play waiting for the store, a key the OS repeats walking the zone
@@ -3043,7 +3122,7 @@ mod saved_password_on_the_form {
         f.filled();
         f.type_text("NewOne7");
         assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
-        f.back(false);
+        f.back(WRONG);
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(SAVED),
@@ -3106,7 +3185,7 @@ mod saved_password_on_the_form {
         mem.forget(&account("Pilot", B)).expect("forgot");
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-        f.back(false);
+        f.back(WRONG);
         assert!(f.login.remember);
         f.walk_to_zone_b();
         f.frame(&[]);

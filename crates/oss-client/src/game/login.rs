@@ -457,17 +457,20 @@ impl Login {
             .then(|| oss_credstore::account(&self.name, &self.server))
     }
 
-    /// The form coming back after a login made from it: refused or cancelled
-    /// (`got_in` false), or the player leaving the game (`got_in` true).
+    /// The form coming back after a login made from it, refused, cancelled,
+    /// timed out or after the game; `wrong_password` when the zone refused it
+    /// as a wrong password.
     ///
-    /// A login that did not get in, made after the store had offered the saved
-    /// password for that account, closes the account to the store on this
-    /// form: a player who clears the box to try again gets an empty box, not
-    /// the saved password back. And a Remember tick carried back with the form
-    /// belongs to the account it was made for, not to the next one.
-    pub fn came_back(&mut self, got_in: bool) {
+    /// Only a wrong-password refusal, of a login made after the store had
+    /// offered the saved password for that account, closes the account to the
+    /// store on this form: a player who clears the box to try again gets an
+    /// empty box, not the saved password back. A timeout, a cancel or a lost
+    /// connection says nothing about the password, and it is offered again.
+    /// And a Remember tick carried back with the form belongs to the account
+    /// it was made for, not to the next one.
+    pub fn came_back(&mut self, wrong_password: bool) {
         let who = self.account();
-        if !got_in
+        if wrong_password
             && let Some(who) = &who
             && self.offered.as_ref() == Some(who)
             && !self.closed.contains(who)
