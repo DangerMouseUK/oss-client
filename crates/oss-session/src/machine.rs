@@ -21,9 +21,11 @@
 //!
 //! **The timezone bias is the standard one**, UTC minus local time in minutes
 //! as Windows keeps it (`TIME_ZONE_INFORMATION::Bias`): 0 in London, 300 in New
-//! York, -60 in Paris, all year. mervbot sends exactly that; nullspace adds the
-//! daylight-saving shift while it is in force. Which the original did is not
-//! recorded anywhere we hold, so this follows mervbot, the older of the two.
+//! York, -60 in Paris, all year. The SubSpace 1.34 client sends exactly that
+//! (its start-up reads `Bias` and nothing else), and so does mervbot;
+//! nullspace adds the daylight-saving shift while it is in force. One thing
+//! the 1.34 client does is not copied: it sends 0 when Windows reports no
+//! daylight saving for the timezone at all, and this sends the true bias.
 //!
 //! **What it gives away.** The serial identifies the computer to every zone a
 //! player visits and to its billing server, which is what the field is for: it

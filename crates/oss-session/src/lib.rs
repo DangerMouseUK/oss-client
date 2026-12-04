@@ -121,6 +121,51 @@ impl fmt::Debug for RegistrationForm {
     }
 }
 
+/// The four login fields, from offset 73 to the redirect id, that the two
+/// login forms fill differently.
+struct LoginTail {
+    /// Offset 73.
+    unknown1: u16,
+    /// Offset 81: the address the socket is bound to in the Continuum form,
+    /// the constant 555 in the SubSpace form.
+    bound_ip: u32,
+    /// Offset 89.
+    server_ip: u32,
+    /// Offset 93.
+    bound_port: u16,
+}
+
+impl LoginTail {
+    /// The SubSpace form, as the SubSpace 1.34 client fills it.
+    ///
+    /// Read from the 1.34 client's own login code, which zeroes all 101 bytes
+    /// and then writes, after the password: the machine id, a connection type
+    /// (4 unless a dial-up connection is open), the timezone bias, the word
+    /// below at 73, the version 134, the constants 444 at 77 and 555 at 81,
+    /// and at 85 a random number it chose once at install and keeps in the
+    /// registry. It writes nothing from 89 on: no zone address and no port.
+    /// Four logins by that client, recorded and decrypted on 2026-11-14,
+    /// carry exactly these values. (The redirect id at 95 is the session's,
+    /// and zero unless a redirect was followed, which that client never is.)
+    ///
+    /// **Offset 73 is the machine id folded to a word.** The client computes
+    /// it once at start-up and ORs in any bit in which the machine id differs
+    /// from the copy it stored at its last successful login, so on a computer
+    /// whose drive has not changed it is this fold alone.
+    ///
+    /// **Offset 85 stays zero here.** This client keeps no install number, a
+    /// zone cannot tell a chosen-at-random number from another, and zero is
+    /// what the Continuum form carries there.
+    fn subspace(machine_id: u32) -> Self {
+        Self {
+            unknown1: (machine_id ^ (machine_id >> 8) ^ (machine_id >> 16)) as u16,
+            bound_ip: 555,
+            server_ip: 0,
+            bound_port: 0,
+        }
+    }
+}
+
 /// Text as the original clients put it on the wire: Windows-1252, one byte a
 /// character.
 ///
@@ -698,7 +743,8 @@ pub struct Session {
     admitted_with: Option<u8>,
     conn: Connection,
     cfg: SessionConfig,
-    /// The zone's address and our own bound port, for the login's tail.
+    /// The zone's address and our own bound port, for the Continuum-form
+    /// login's tail.
     /// `(0, 0)` until a driver supplies them; see
     /// [`Session::set_local_endpoint`].
     endpoint: (u32, u16),
@@ -774,7 +820,11 @@ impl Session {
     /// Tell the session what address it is dialling and which local port it is
     /// dialling from, so the login can carry them.
     ///
-    /// The login's tail reports both, and some servers read them: a zero
+    /// **Only the Continuum-form login carries them.** The SubSpace form
+    /// leaves both at zero, as the SubSpace 1.34 client does (see
+    /// `LoginTail::subspace`), whatever is set here.
+    ///
+    /// That form's tail reports both, and some servers read them: a zero
     /// server address together with a zero port is taken to mean a SOCKS5
     /// proxy, and the port is compared with the datagram's source port to
     /// detect NAT. **That is the Subspace Server .NET model, and it is the only
@@ -1264,6 +1314,19 @@ impl Session {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
             FixedStr::new(&bytes[..end.min(31)])
         };
+        // Four fields from offset 73 on are filled differently by the two
+        // forms, and each is sent here as its own client sends it.
+        let tail = if form.continuum_id.is_some() {
+            LoginTail {
+                unknown1: 0,
+                // Zero, as a real client sends for an `INADDR_ANY` bind.
+                bound_ip: 0,
+                server_ip: self.endpoint.0,
+                bound_port: self.endpoint.1,
+            }
+        } else {
+            LoginTail::subspace(self.cfg.machine_id)
+        };
         let login = Login {
             kind: form.kind,
             flags: u8::from(self.new_user_sent),
@@ -1272,18 +1335,17 @@ impl Session {
             machine_id: self.cfg.machine_id,
             connect_type: 4,
             timezone_bias: self.cfg.timezone_bias,
-            unknown1: 0,
+            unknown1: tail.unknown1,
             client_version: form.version,
             field444: 444,
-            // Zero, as a real client sends for an `INADDR_ANY` bind -- not the
-            // 555 this used to carry, which is not an address.
-            bound_ip: 0,
-            // A real client sends zero here. This used to repeat `machine_id`,
-            // and it is the one field in this range ASSS reads (`core.c`,
-            // `p->permid = pkt->D2`), where it feeds the alias database.
+            bound_ip: tail.bound_ip,
+            // Zero. This used to repeat `machine_id`, and it is the one field
+            // in this range ASSS reads (`core.c`, `p->permid = pkt->D2`), where
+            // it feeds the alias database. See [`LoginTail::subspace`] for
+            // what a SubSpace 1.34 client keeps here.
             permission_id: 0,
-            server_ip: self.endpoint.0,
-            bound_port: self.endpoint.1,
+            server_ip: tail.server_ip,
+            bound_port: tail.bound_port,
             redirect_id: self.cfg.redirect_id,
             using_proxy: 0,
             unused: 0,
@@ -4335,6 +4397,158 @@ mod tests {
         assert_eq!(login.redirect_id, 0x0102_0304);
     }
 
+    /// A SubSpace-form login is the SubSpace 1.34 client's, byte for byte.
+    ///
+    /// Each row is the 101 bytes that client's own login code builds for an
+    /// invented name, password, machine id and timezone bias, with the
+    /// connection type it reports when no dial-up connection is open (4), the
+    /// machine id unchanged since its last login, and the install number it
+    /// keeps in the registry at zero. Ours is the session's own `send_login`.
+    ///
+    /// They pin every byte: the name and the password as C strings bounded by
+    /// their fields (31 bytes at most, then NUL, zeros after); the machine id
+    /// folded to a word at 73; 444 and 555; and nothing from 85 on -- no zone
+    /// address and no port, though the session here has both.
+    #[test]
+    fn a_subspace_login_is_the_1_34_clients_byte_for_byte() {
+        let rows: [(&str, &str, u32, i16, &str); 12] = [
+            (
+                "Invented Name",
+                "invented",
+                0x12345678,
+                0,
+                "\
+                 0900496e76656e746564204e616d6500000000000000000000000000000000000000\
+                 696e76656e7465640000000000000000000000000000000000000000000000007856\
+                 34120400001a708600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "A",
+                "b",
+                0x000007d0,
+                300,
+                "\
+                 09004100000000000000000000000000000000000000000000000000000000000000\
+                 6200000000000000000000000000000000000000000000000000000000000000d007\
+                 0000042c01d7078600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "Name Of 23 Characters..",
+                "a password of 23 chars.",
+                0x7fffffff,
+                -60,
+                "\
+                 09004e616d65204f6620323320436861726163746572732e2e000000000000000000\
+                 612070617373776f7264206f662032332063686172732e000000000000000000ffff\
+                 ff7f04c4ffff7f8600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "twenty-four characters!!",
+                "twenty-four characters!!",
+                0x0badf00d,
+                480,
+                "\
+                 09007477656e74792d666f7572206368617261637465727321210000000000000000\
+                 7477656e74792d666f75722063686172616374657273212100000000000000000df0\
+                 ad0b04e00150568600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "a name of thirty-one characters",
+                "a password, thirty-one in all..",
+                0x4d3c2b1a,
+                -420,
+                "\
+                 090061206e616d65206f66207468697274792d6f6e65206368617261637465727300\
+                 612070617373776f72642c207468697274792d6f6e6520696e20616c6c2e2e001a2b\
+                 3c4d045cfe0d5a8600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "a name of thirty-two characters.",
+                "a password of thirty-two bytes..",
+                0x01020304,
+                60,
+                "\
+                 090061206e616d65206f66207468697274792d74776f206368617261637465727300\
+                 612070617373776f7264206f66207468697274792d74776f2062797465732e000403\
+                 0201043c0005008600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "a name far longer than the field can carry, cut",
+                "a password far longer than the field can carry",
+                0x60000001,
+                0,
+                "\
+                 090061206e616d6520666172206c6f6e676572207468616e20746865206669656c00\
+                 612070617373776f726420666172206c6f6e676572207468616e2074686520000100\
+                 006004000001608600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "star",
+                "pass*zone",
+                0x22221111,
+                0,
+                "\
+                 09007374617200000000000000000000000000000000000000000000000000000000\
+                 706173732a7a6f6e6500000000000000000000000000000000000000000000001111\
+                 222204000022118600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "Caf\u{e9}",
+                "pi\u{f1}ata\u{a3}",
+                0x13579bdf,
+                -60,
+                "\
+                 0900436166e900000000000000000000000000000000000000000000000000000000\
+                 7069f1617461a300000000000000000000000000000000000000000000000000df9b\
+                 571304c4ff13df8600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "^_^ {~}",
+                " !\u{22}#$%&'()+,-./:;<=>?@[\u{5c}]",
+                0x0f0f0f0f,
+                720,
+                "\
+                 09005e5f5e207b7e7d00000000000000000000000000000000000000000000000000\
+                 202122232425262728292b2c2d2e2f3a3b3c3d3e3f405b5c5d000000000000000f0f\
+                 0f0f04d0020f0f8600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "x",
+                "\u{20ac}\u{fe}\u{ff}",
+                0x76543210,
+                0,
+                "\
+                 09007800000000000000000000000000000000000000000000000000000000000000\
+                 80feff00000000000000000000000000000000000000000000000000000000001032\
+                 547604000076108600bc0100002b02000000000000000000000000000000000000",
+            ),
+            (
+                "Zz",
+                "0123456789",
+                0x00000065,
+                -720,
+                "\
+                 09005a7a000000000000000000000000000000000000000000000000000000000000\
+                 30313233343536373839000000000000000000000000000000000000000000006500\
+                 00000430fd65008600bc0100002b02000000000000000000000000000000000000",
+            ),
+        ];
+        for (name, password, machine_id, timezone_bias, real) in rows {
+            let cfg = SessionConfig {
+                name: name.into(),
+                password: password.into(),
+                machine_id,
+                timezone_bias,
+                ..Default::default()
+            };
+            let mut s = Session::new(cfg, 0, 1);
+            s.set_local_endpoint(0x0A0B_0C0D, 4242);
+            s.send_login();
+            let ours: String = s.buf.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(ours, real, "{name}");
+        }
+    }
+
     /// A name or password is a C string on the wire: it ends at its first
     /// NUL, and nothing typed after one is sent.
     #[test]
@@ -4353,6 +4567,47 @@ mod tests {
         password[..4].copy_from_slice(b"pass");
         assert_eq!(login.name.0, name);
         assert_eq!(login.password.0, password);
+    }
+
+    /// The Continuum form keeps its own fields after the version: the zone
+    /// address and the local port, which zones are known to check, and zero
+    /// where the SubSpace form has the folded machine id and 555.
+    #[test]
+    fn a_continuum_form_login_keeps_the_zone_address_and_port() {
+        #[derive(Debug)]
+        struct LongLogin;
+        impl ClientProfile for LongLogin {
+            fn login(&self) -> LoginForm {
+                LoginForm::continuum(40, [0; 64])
+            }
+            fn security(&self, _: SecurityChallenge) -> SecurityAnswer {
+                SecurityAnswer {
+                    exe_checksum: 0,
+                    continuum: None,
+                }
+            }
+        }
+        let cfg = SessionConfig {
+            password: "pw".into(),
+            machine_id: 0x1234_5678,
+            client: std::sync::Arc::new(LongLogin),
+            ..Default::default()
+        };
+        let mut s = Session::new(cfg, 0, 1);
+        s.set_local_endpoint(0x0A0B_0C0D, 4242);
+        s.send_login();
+        let login = c2s::Login::decode(&s.buf.clone()).expect("a login went out");
+        assert_eq!(s.buf.len(), c2s::Login::CONT_LEN);
+        assert_eq!(
+            (
+                login.unknown1,
+                login.field444,
+                login.bound_ip,
+                login.permission_id
+            ),
+            (0, 444, 0, 0)
+        );
+        assert_eq!((login.server_ip, login.bound_port), (0x0A0B_0C0D, 4242));
     }
 
     /// Hyperspace, 2026-11-17: the zone said exactly what was wrong in a login
