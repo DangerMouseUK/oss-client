@@ -284,7 +284,11 @@ fn base_layer_tile(id: u8) -> bool {
     matches!(id, 1..=169 | tile::SAFE | tile::FIRST_FLY_OVER..=tile::LAST_FLY_OVER)
 }
 
+/// Between the last two ticks' positions, `t` of the way (0 to 1). Past 1 there is
+/// no position to draw yet, only a guess: a frame that leaves ticks still to run
+/// (a catch-up stopped by its time budget) draws at the last one.
 pub fn lerp_pos(a: Pos, b: Pos, t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
     let (ax, ay) = a.to_f32();
     let (bx, by) = b.to_f32();
     // Large jumps (respawn, warp) snap instead of sliding across the map.
@@ -295,6 +299,7 @@ pub fn lerp_pos(a: Pos, b: Pos, t: f32) -> (f32, f32) {
 }
 
 pub fn lerp_direction(prev: u32, cur: u32, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
     let n = ROTATION_UNITS as i64;
     let mut d = cur as i64 - prev as i64;
     if d > n / 2 {

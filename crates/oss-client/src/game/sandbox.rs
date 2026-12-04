@@ -2575,7 +2575,10 @@ impl Sandbox {
 
     /// Queues the whole frame on the renderer and returns the starfield parameters.
     pub fn draw(&mut self, r: &mut Renderer) -> StarParams {
-        let alpha = self.acc.as_secs_f32() / TICK.as_secs_f32();
+        // Ticks still due (a catch-up its time budget stopped) are not drawn
+        // ahead of their running: past the last tick, everything would be flung
+        // forward along its velocity by however many there are.
+        let alpha = (self.acc.as_secs_f32() / TICK.as_secs_f32()).min(1.0);
         let cam = self.camera(alpha);
         let tints = self.palette.text_tints();
         // Before the canvases below take a copy of `self.atlas`, or they spend the
@@ -2956,6 +2959,17 @@ mod tests {
         detach_from(&mut t, &mut me, 1, 1);
         assert_eq!(me, None, "you, killed or changing, let go");
         assert!(!t.contains_key(&1));
+    }
+
+    /// A frame with ticks still to run draws at the last tick, never past it.
+    #[test]
+    fn drawing_never_runs_past_the_last_tick() {
+        use oss_sim::Pos;
+        let (a, b) = (Pos::from_pixels(100, 100), Pos::from_pixels(110, 100));
+        assert_eq!(super::view::lerp_pos(a, b, 0.5), (105.0, 100.0));
+        assert_eq!(super::view::lerp_pos(a, b, 12.0), (110.0, 100.0));
+        assert_eq!(super::view::lerp_pos(a, b, -1.0), (100.0, 100.0));
+        assert_eq!(lerp_direction(1_000, 3_000, 9.0), 3);
     }
 
     #[test]
