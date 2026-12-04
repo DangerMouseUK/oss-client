@@ -193,6 +193,15 @@ pub struct Online {
     pub redirected: bool,
 }
 
+/// How a login ended, as the start-up form needs to know it: the code the
+/// zone refused it with, if it refused it, and whether the server that
+/// answered was reached by a redirect rather than picked by the player.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoginEnd {
+    pub refused: Option<u8>,
+    pub redirected: bool,
+}
+
 /// What a redirect gets: see [`Online::redirect_verdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RedirectVerdict {
@@ -747,11 +756,12 @@ impl Online {
         self.session.disconnect();
     }
 
-    /// The refusal code to hand the start-up form, for the name and zone the
-    /// player picked: none when it came from a server reached by a redirect,
-    /// which says nothing about the picked zone's saved password.
-    pub fn refused_by_the_zone_picked(&self) -> Option<u8> {
-        if self.redirected { None } else { self.refused }
+    /// How the login on this connection ended, for the start-up form.
+    pub fn login_end(&self) -> LoginEnd {
+        LoginEnd {
+            refused: self.refused,
+            redirected: self.redirected,
+        }
     }
 
     /// The session did not send the login, and says why.
@@ -1071,15 +1081,25 @@ mod tests {
         assert!(!net.registration && net.error.is_some());
     }
 
-    /// A refusal from a server reached by a redirect is not the picked zone's.
+    /// A connection that followed a redirect says so in how its login ended,
+    /// with the refusal code as it is: the start-up form decides what each
+    /// means for the zone the player picked.
     #[test]
-    fn a_redirected_servers_refusal_is_not_the_picked_zones() {
+    fn a_followed_redirect_is_in_how_the_login_ended() {
         let supplied = Supplied::default();
         let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        assert_eq!(net.login_end(), super::LoginEnd::default());
+        admit(&mut net, oss_proto::s2c::login_code::OK);
+        net.follow_redirect("127.0.0.1:5001".into(), None, 0);
+        assert!(net.error.is_none(), "{:?}", net.error);
         net.refused = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
-        assert_eq!(net.refused_by_the_zone_picked(), net.refused);
-        net.redirected = true;
-        assert_eq!(net.refused_by_the_zone_picked(), None);
+        assert_eq!(
+            net.login_end(),
+            super::LoginEnd {
+                refused: Some(oss_proto::s2c::login_code::BAD_PASSWORD),
+                redirected: true,
+            }
+        );
     }
 
     /// A password that is empty to a zone -- one beginning with NUL -- is

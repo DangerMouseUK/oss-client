@@ -2280,6 +2280,16 @@ impl Sandbox {
     }
 
     /// Adds an LVZ file's objects (logged and skipped if it doesn't parse).
+    /// How the login on this game's connection ended: a redirect followed
+    /// in the game can end in a refusal from the server it led to. Nothing
+    /// for a game with no connection.
+    pub fn login_end(&self) -> crate::game::online::LoginEnd {
+        self.net
+            .as_ref()
+            .map(crate::game::online::Online::login_end)
+            .unwrap_or_default()
+    }
+
     /// Leaves the zone, when this game is an online one.
     pub fn disconnect(&mut self) {
         if let Some(net) = self.net.as_mut() {

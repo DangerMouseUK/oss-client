@@ -29,6 +29,7 @@
 //! are.
 
 use std::fmt;
+use std::time::Instant;
 
 use oss_session::{RegistrationForm, Sex};
 use winit::keyboard::KeyCode;
@@ -216,10 +217,13 @@ pub struct Prompt {
     pub error: Option<String>,
     /// Where everything was drawn last frame, so a click finds it.
     spots: Vec<(Rect, Spot)>,
-    /// Nothing has been answered yet: the frame the box appears in. Keys from
-    /// that frame were pressed for the screen beneath it -- an Enter still down
-    /// from Play -- and are not an answer to a question not yet seen.
-    fresh: bool,
+    /// When the box first took input: the frame it appeared in. Keys from that
+    /// frame were pressed for the screen beneath it -- an Enter still down
+    /// from Play -- and are not an answer to a question not yet seen. The
+    /// question whether to make the name takes no answer for a moment more
+    /// ([`ANSWER_WAIT`](super::ANSWER_WAIT)): a yes there makes a name on the
+    /// zone.
+    appeared: Option<Instant>,
 }
 
 impl fmt::Debug for Prompt {
@@ -276,7 +280,7 @@ impl Prompt {
             no: "Esc = No",
             error: None,
             spots: Vec::new(),
-            fresh: true,
+            appeared: None,
         }
     }
 
@@ -319,7 +323,7 @@ impl Prompt {
             no: "Esc = Disconnect from server",
             error: None,
             spots: Vec::new(),
-            fresh: true,
+            appeared: None,
         };
         p.focus = p.find(EMAIL);
         p
@@ -397,12 +401,23 @@ impl Prompt {
         words.join(" ").contains(text)
     }
 
-    pub fn input(&mut self, strokes: &[Stroke], shift: bool) -> Option<Answer> {
-        if std::mem::take(&mut self.fresh) {
+    /// Whether the question whether to make the name has only just
+    /// appeared, too soon for an answer to it to be one.
+    fn too_soon(&self, now: Instant) -> bool {
+        self.kind == Kind::NewAccount
+            && self.appeared.is_none_or(|at| now < at + super::ANSWER_WAIT)
+    }
+
+    /// This frame's keys, at `now`. Esc is a no at any time after the first
+    /// frame: it makes nothing and leaves the zone.
+    pub fn input(&mut self, strokes: &[Stroke], shift: bool, now: Instant) -> Option<Answer> {
+        if self.appeared.is_none() {
+            self.appeared = Some(now);
             return None;
         }
+        let too_soon = self.too_soon(now);
         for stroke in strokes {
-            if self.kind == Kind::NewAccount && !stroke.repeat {
+            if self.kind == Kind::NewAccount && !stroke.repeat && !too_soon {
                 match stroke.text.map(|c| c.to_ascii_lowercase()) {
                     Some('y') => return self.yes(),
                     Some('n') => return Some(self.no()),
@@ -448,7 +463,7 @@ impl Prompt {
                 _ => {}
             }
             match stroke.first_press() {
-                Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                Some(KeyCode::Enter | KeyCode::NumpadEnter) if !too_soon => {
                     if let Some(answer) = self.yes() {
                         return Some(answer);
                     }
@@ -461,8 +476,9 @@ impl Prompt {
     }
 
     /// A click at (`x`, `y`) in UI pixels, against what the last frame drew.
-    pub fn click(&mut self, x: f32, y: f32) -> Option<Answer> {
+    pub fn click(&mut self, x: f32, y: f32, now: Instant) -> Option<Answer> {
         match self.spot_at(x, y)? {
+            Spot::Yes | Spot::No if self.too_soon(now) => None,
             Spot::Line(i) => {
                 if self.pickable(i) {
                     self.focus = i;
@@ -721,25 +737,68 @@ fn looks_like_email(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The box as it is once it has been on screen for a frame: keys from the
-    /// frame it appears in are not answers.
+    /// `ms` after the box appears in these tests.
+    fn at(ms: u64) -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now) + std::time::Duration::from_millis(ms)
+    }
+
+    /// Well after the box appeared, when the player has read it.
+    fn later() -> Instant {
+        at(2000)
+    }
+
+    /// The box as it is once it has been on screen a while: keys from the
+    /// frame it appears in are not answers, nor are its answers straight
+    /// after.
     fn shown(mut p: Prompt) -> Prompt {
-        assert_eq!(p.input(&[], false), None);
+        assert_eq!(p.input(&[], false, at(0)), None);
         p
     }
 
     /// Keys from the frame the box appears in -- an Enter, a Y, still down
-    /// from the screen beneath -- answer nothing; from the next frame they do.
+    /// from the screen beneath -- answer nothing; nor does any answer to the
+    /// question for a moment after it appears, as Enter waits on every screen
+    /// of the login: a Y, an N, or a click on Yes or No meant for the screen
+    /// beneath, or made before the question was read, must not make a name
+    /// on the zone. After that moment they answer.
     #[test]
-    fn the_box_ignores_keys_from_its_first_frame() {
+    fn the_question_takes_no_answer_for_a_moment_after_it_appears() {
         use winit::keyboard::KeyCode;
-        let mut p = Prompt::new_account(None, None);
         let yes = [Stroke::press(KeyCode::KeyY).typing('y')];
-        assert_eq!(p.input(&[Stroke::press(KeyCode::Enter)], false), None);
-        assert_eq!(p.input(&yes, false), Some(Answer::Create));
+        let no = [Stroke::press(KeyCode::KeyN).typing('n')];
+        let mut p = Prompt::new_account(None, None);
+        assert_eq!(
+            p.input(&[Stroke::press(KeyCode::Enter)], false, at(0)),
+            None,
+            "the first frame"
+        );
+        assert_eq!(p.input(&yes, false, at(16)), None, "Y straight after");
+        assert_eq!(p.input(&no, false, at(100)), None, "N straight after");
+        assert_eq!(
+            p.input(&[Stroke::press(KeyCode::Enter)], false, at(150)),
+            None,
+            "Enter straight after"
+        );
+        p.spots = vec![
+            (Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes),
+            (Rect::new(50.0, 20.0, 40.0, 13.0), Spot::No),
+        ];
+        assert_eq!(p.click(10.0, 25.0, at(200)), None, "a click on Yes");
+        assert_eq!(p.click(60.0, 25.0, at(300)), None, "a click on No");
+        assert_eq!(p.input(&yes, false, at(520)), Some(Answer::Create));
 
         let mut p = Prompt::new_account(None, None);
-        assert_eq!(p.input(&yes, false), None, "the first frame");
+        assert_eq!(p.input(&yes, false, at(0)), None, "Y in the first frame");
+        p.spots = vec![(Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes)];
+        assert_eq!(p.click(10.0, 25.0, at(520)), Some(Answer::Create));
+
+        // A Y held down from before: the window repeating it is not a press,
+        // so it answers nothing once the moment is over either.
+        let mut p = Prompt::new_account(None, None);
+        assert_eq!(p.input(&yes, false, at(0)), None);
+        let held = [Stroke::press(KeyCode::KeyY).typing('y').repeated(true)];
+        assert_eq!(p.input(&held, false, at(600)), None, "a repeat");
     }
 
     fn typed(s: &str) -> Vec<Stroke> {
@@ -812,7 +871,7 @@ mod tests {
             (KeyCode::Escape, Answer::Cancel),
         ] {
             let mut p = shown(Prompt::new_account(None, None));
-            assert_eq!(p.input(&keys(&[k]), false), Some(want));
+            assert_eq!(p.input(&keys(&[k]), false, later()), Some(want));
         }
         for (s, want) in [
             ("y", Answer::Create),
@@ -821,10 +880,14 @@ mod tests {
             ("N", Answer::Cancel),
         ] {
             let mut p = shown(Prompt::new_account(None, None));
-            assert_eq!(p.input(&typed(s), false), Some(want), "{s}");
+            assert_eq!(p.input(&typed(s), false, later()), Some(want), "{s}");
         }
         let mut p = shown(Prompt::new_account(None, None));
-        assert_eq!(p.input(&typed("q"), false), None, "any other key waits");
+        assert_eq!(
+            p.input(&typed("q"), false, later()),
+            None,
+            "any other key waits"
+        );
     }
 
     /// Everything the keys do, a click does: the two words on the foot line
@@ -837,9 +900,9 @@ mod tests {
             (Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes),
             (Rect::new(50.0, 20.0, 40.0, 13.0), Spot::No),
         ];
-        assert_eq!(p.click(10.0, 25.0), Some(Answer::Create));
-        assert_eq!(p.click(60.0, 25.0), Some(Answer::Cancel));
-        assert_eq!(p.click(200.0, 200.0), None, "outside everything");
+        assert_eq!(p.click(10.0, 25.0, later()), Some(Answer::Create));
+        assert_eq!(p.click(60.0, 25.0, later()), Some(Answer::Cancel));
+        assert_eq!(p.click(200.0, 200.0, later()), None, "outside everything");
     }
 
     /// Continuum's fields, in Continuum's order, with the e-mail first, marked
@@ -880,27 +943,27 @@ mod tests {
         let mut p = shown(Prompt::registration());
         let tab = keys(&[KeyCode::Tab]);
         let right = keys(&[KeyCode::ArrowRight]);
-        p.input(&typed("ada@example.org "), false);
-        p.input(&tab, false);
-        p.input(&typed("Ada Lovelace"), false);
-        p.input(&tab, false);
-        p.input(&typed("London"), false);
-        p.input(&tab, false);
-        p.input(&typed("England"), false);
-        p.input(&tab, false);
-        p.input(&typed("36"), false);
-        p.input(&tab, false);
+        p.input(&typed("ada@example.org "), false, later());
+        p.input(&tab, false, later());
+        p.input(&typed("Ada Lovelace"), false, later());
+        p.input(&tab, false, later());
+        p.input(&typed("London"), false, later());
+        p.input(&tab, false, later());
+        p.input(&typed("England"), false, later());
+        p.input(&tab, false, later());
+        p.input(&typed("36"), false, later());
+        p.input(&tab, false, later());
         assert_eq!(focused(&p), CONNECT_FROM);
-        p.input(&space(), false);
-        p.input(&right, false);
-        p.input(&right, false);
-        p.input(&space(), false);
-        p.input(&tab, false);
+        p.input(&space(), false, later());
+        p.input(&right, false, later());
+        p.input(&right, false, later());
+        p.input(&space(), false, later());
+        p.input(&tab, false, later());
         assert_eq!(focused(&p), SEX);
-        p.input(&right, false);
-        p.input(&space(), false);
+        p.input(&right, false, later());
+        p.input(&space(), false, later());
         assert_eq!(
-            p.input(&keys(&[KeyCode::Enter]), false),
+            p.input(&keys(&[KeyCode::Enter]), false, later()),
             Some(Answer::Send(RegistrationForm {
                 real_name: "Ada Lovelace".into(),
                 email: "ada@example.org".into(),
@@ -920,13 +983,13 @@ mod tests {
     #[test]
     fn tab_and_the_arrows_move_between_answers() {
         let mut p = shown(Prompt::registration());
-        p.input(&keys(&[KeyCode::ArrowUp]), false);
+        p.input(&keys(&[KeyCode::ArrowUp]), false, later());
         assert_eq!(focused(&p), SEX, "back from the first goes to the last");
-        p.input(&keys(&[KeyCode::Tab]), false);
+        p.input(&keys(&[KeyCode::Tab]), false, later());
         assert_eq!(focused(&p), EMAIL, "and on from the last to the first");
-        p.input(&keys(&[KeyCode::ArrowDown]), false);
+        p.input(&keys(&[KeyCode::ArrowDown]), false, later());
         assert_eq!(focused(&p), REAL_NAME);
-        p.input(&keys(&[KeyCode::Tab]), true);
+        p.input(&keys(&[KeyCode::Tab]), true, later());
         assert_eq!(focused(&p), EMAIL);
     }
 
@@ -935,12 +998,12 @@ mod tests {
     #[test]
     fn a_missing_or_odd_email_is_refused() {
         let mut p = shown(Prompt::registration());
-        p.input(&keys(&[KeyCode::Tab]), false);
-        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false), None);
+        p.input(&keys(&[KeyCode::Tab]), false, later());
+        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false, later()), None);
         assert!(p.error.as_deref().is_some_and(|e| e.contains("required")));
         assert_eq!(focused(&p), EMAIL);
-        p.input(&typed("Ada Lovelace"), false);
-        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false), None);
+        p.input(&typed("Ada Lovelace"), false, later());
+        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false, later()), None);
         assert!(
             p.error
                 .as_deref()
@@ -954,9 +1017,9 @@ mod tests {
     #[test]
     fn only_the_email_is_required() {
         let mut p = shown(Prompt::registration());
-        p.input(&typed("a@b.co"), false);
+        p.input(&typed("a@b.co"), false, later());
         assert_eq!(
-            p.input(&keys(&[KeyCode::Enter]), false),
+            p.input(&keys(&[KeyCode::Enter]), false, later()),
             Some(Answer::Send(RegistrationForm {
                 real_name: String::new(),
                 email: "a@b.co".into(),
@@ -986,20 +1049,20 @@ mod tests {
     fn ticks_toggle_and_round_buttons_choose_one() {
         let mut p = shown(Prompt::registration());
         p.focus = p.find(CONNECT_FROM);
-        p.input(&space(), false);
-        p.input(&keys(&[KeyCode::ArrowRight]), false);
-        p.input(&space(), false);
+        p.input(&space(), false, later());
+        p.input(&keys(&[KeyCode::ArrowRight]), false, later());
+        p.input(&space(), false, later());
         assert_eq!(p.set(CONNECT_FROM), [true, true, false]);
-        p.input(&space(), false);
+        p.input(&space(), false, later());
         assert_eq!(p.set(CONNECT_FROM), [true, false, false]);
 
         p.focus = p.find(SEX);
-        p.input(&space(), false);
+        p.input(&space(), false, later());
         assert_eq!(p.set(SEX), [true, false]);
-        p.input(&keys(&[KeyCode::ArrowRight]), false);
-        p.input(&space(), false);
+        p.input(&keys(&[KeyCode::ArrowRight]), false, later());
+        p.input(&space(), false, later());
         assert_eq!(p.set(SEX), [false, true]);
-        p.input(&space(), false);
+        p.input(&space(), false, later());
         assert_eq!(p.set(SEX), [false, true], "a chosen one stays chosen");
     }
 
@@ -1013,8 +1076,8 @@ mod tests {
             text: Some(' '),
             repeat: true,
         };
-        p.input(&space(), false);
-        p.input(&[held, held], false);
+        p.input(&space(), false, later());
+        p.input(&[held, held], false, later());
         assert_eq!(p.set(CONNECT_FROM), [true, false, false]);
     }
 
@@ -1023,9 +1086,9 @@ mod tests {
     fn space_types_in_a_field() {
         let mut p = shown(Prompt::registration());
         p.focus = p.find(REAL_NAME);
-        p.input(&typed("Ada"), false);
-        p.input(&space(), false);
-        p.input(&typed("L"), false);
+        p.input(&typed("Ada"), false, later());
+        p.input(&space(), false, later());
+        p.input(&typed("L"), false, later());
         assert_eq!(p.text(REAL_NAME), "Ada L");
     }
 
@@ -1034,18 +1097,18 @@ mod tests {
     #[test]
     fn age_is_a_number_that_fits_a_byte() {
         let mut p = shown(Prompt::registration());
-        p.input(&typed("a@b.co"), false);
+        p.input(&typed("a@b.co"), false, later());
         p.focus = p.find(SEX);
-        p.input(&space(), false);
+        p.input(&space(), false, later());
         p.focus = p.find(AGE);
-        p.input(&typed("3x0-0"), false);
+        p.input(&typed("3x0-0"), false, later());
         assert_eq!(p.text(AGE), "300", "digits only, three at most");
-        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false), None);
+        assert_eq!(p.input(&keys(&[KeyCode::Enter]), false, later()), None);
         assert!(p.error.as_deref().is_some_and(|e| e.contains("255")));
         assert_eq!(focused(&p), AGE);
-        p.input(&keys(&[KeyCode::Backspace; 3]), false);
+        p.input(&keys(&[KeyCode::Backspace; 3]), false, later());
         assert!(matches!(
-            p.input(&keys(&[KeyCode::Enter]), false),
+            p.input(&keys(&[KeyCode::Enter]), false, later()),
             Some(Answer::Send(RegistrationForm { age: 0, .. }))
         ));
     }
@@ -1062,7 +1125,7 @@ mod tests {
             (STATE, STATE_MAX),
         ] {
             p.focus = p.find(label);
-            p.input(&typed(&"x".repeat(80)), false);
+            p.input(&typed(&"x".repeat(80)), false, later());
             assert_eq!(p.text(label).len(), max, "{label}");
         }
     }
@@ -1073,9 +1136,9 @@ mod tests {
     fn escape_disconnects() {
         let mut p = shown(Prompt::registration());
         assert_eq!(p.no, "Esc = Disconnect from server");
-        p.input(&typed("a@b.co"), false);
+        p.input(&typed("a@b.co"), false, later());
         assert_eq!(
-            p.input(&keys(&[KeyCode::Escape]), false),
+            p.input(&keys(&[KeyCode::Escape]), false, later()),
             Some(Answer::Disconnect)
         );
     }
@@ -1098,27 +1161,27 @@ mod tests {
             (Rect::new(0.0, 60.0, 40.0, 13.0), Spot::Yes),
             (Rect::new(50.0, 60.0, 40.0, 13.0), Spot::No),
         ];
-        assert_eq!(p.click(10.0, 25.0), None);
+        assert_eq!(p.click(10.0, 25.0, later()), None);
         assert_eq!(focused(&p), CONNECT_FROM, "a row's label picks it");
         assert_eq!(p.set(CONNECT_FROM), [false, false, false]);
-        p.click(160.0, 25.0);
+        p.click(160.0, 25.0, later());
         assert_eq!(p.set(CONNECT_FROM), [false, true, false]);
-        p.click(160.0, 45.0);
+        p.click(160.0, 45.0, later());
         assert_eq!(p.set(SEX), [false, true]);
-        p.click(110.0, 45.0);
+        p.click(110.0, 45.0, later());
         assert_eq!(p.set(SEX), [true, false]);
-        p.click(10.0, 5.0);
+        p.click(10.0, 5.0, later());
         assert_eq!(focused(&p), EMAIL);
-        p.input(&typed("a@b.co"), false);
+        p.input(&typed("a@b.co"), false, later());
         assert!(matches!(
-            p.click(10.0, 65.0),
+            p.click(10.0, 65.0, later()),
             Some(Answer::Send(RegistrationForm {
                 from_work: true,
                 sex: Some(Sex::Male),
                 ..
             }))
         ));
-        assert_eq!(p.click(60.0, 65.0), Some(Answer::Disconnect));
+        assert_eq!(p.click(60.0, 65.0, later()), Some(Answer::Disconnect));
     }
 
     #[test]
@@ -1137,7 +1200,7 @@ mod tests {
     #[test]
     fn the_box_cannot_print_what_was_typed_into_it() {
         let mut p = shown(Prompt::registration());
-        p.input(&typed("ada@lovelace.org"), false);
+        p.input(&typed("ada@lovelace.org"), false, later());
         assert!(!format!("{p:?}").contains("lovelace"));
         let form = Answer::Send(RegistrationForm {
             real_name: "Ada Lovelace".into(),

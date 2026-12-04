@@ -17,7 +17,7 @@ use crate::game::account::{Answer, Prompt};
 use crate::game::art::{self, Art};
 use crate::game::input::{InputState, Stroke, char_for, shifted_char};
 use crate::game::login::{Choice, Login};
-use crate::game::online::{Online, ServerOptions, Supplied};
+use crate::game::online::{LoginEnd, Online, ServerOptions, Supplied};
 use crate::game::remember;
 use crate::game::sandbox::Sandbox;
 use crate::game::settings_ui::{SettingsUi, UiAction};
@@ -472,7 +472,7 @@ impl App {
     /// a zone (`--server`) or in the sandbox never saw one, so one is made from the
     /// settings and from what that run was playing -- the originals always have a
     /// front end to come back to, and vanishing is the thing being fixed.
-    fn back_to_front_end(&mut self) -> Result<(), String> {
+    fn back_to_front_end(&mut self, ended: LoginEnd) -> Result<(), String> {
         let Some(run) = self.running.as_mut() else {
             return Ok(());
         };
@@ -498,7 +498,7 @@ impl App {
             }
         };
         login.error = None;
-        let recall = back_on_the_form(&mut login, None);
+        let recall = back_on_the_form(&mut login, ended);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
         run.screen = Screen::Login(Box::new(LoginScreen {
             login,
@@ -1084,12 +1084,13 @@ impl App {
             // Why the player is going back, when they are.
             let mut give_up = None;
             if let Some(prompt) = conn.prompt.as_mut() {
-                let mut answer = prompt.input(&strokes, self.input.shift());
+                let now = std::time::Instant::now();
+                let mut answer = prompt.input(&strokes, self.input.shift(), now);
                 if answer.is_none()
                     && clicked
                     && let Some((mx, my)) = cursor
                 {
-                    answer = prompt.click(mx, my);
+                    answer = prompt.click(mx, my, now);
                 }
                 match answer {
                     Some(Answer::Create) => {
@@ -1138,11 +1139,7 @@ impl App {
                         login.error = err.or(give_up);
                         // Did not get in: a saved password offered for this
                         // name and zone is not offered again on this form.
-                        let recall = back_on_the_form_from(
-                            &mut login,
-                            net.refused_by_the_zone_picked(),
-                            net.redirected,
-                        );
+                        let recall = back_on_the_form(&mut login, net.login_end());
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -1272,8 +1269,9 @@ impl App {
                     game.update(&mut idle);
                 }
                 if game.leave {
+                    let ended = game.login_end();
                     game.disconnect();
-                    if let Err(e) = self.back_to_front_end() {
+                    if let Err(e) = self.back_to_front_end(ended) {
                         return self.fail(event_loop, e);
                     }
                     return;
@@ -2048,7 +2046,12 @@ fn form_frame(
         // last letter typed before clicking is part of the password.
         Some(Spot::Play) => {
             let _ = login.input(strokes, shift);
-            login.play()
+            if guard.holds(now) {
+                log::info!("Play clicked as the form changed: held back");
+                None
+            } else {
+                login.play()
+            }
         }
         Some(Spot::Quit) => Some(Choice::Quit),
         Some(Spot::Options) => Some(Choice::Options),
@@ -2167,33 +2170,24 @@ fn form_frame(
 /// The form comes back after a login made from it: what it carries is
 /// brought up to date ([`Login::came_back`]), and the screen's link to the
 /// password store starts afresh. Both places the form comes back go through
-/// here: from the game with no refusal, and from a login that did not get in
-/// with the code the zone refused it with, if it refused it.
+/// here, with how the login on the connection ended: from a login that did
+/// not get in, and from the game -- where a redirect followed in the game can
+/// have ended in a refusal from the server it led to.
 ///
 /// Only [`login_code::BAD_PASSWORD`](oss_proto::s2c::login_code::BAD_PASSWORD)
 /// says the password was wrong. A zone that has locked a name out after too
 /// many wrong passwords refuses every later login the same way, the right
 /// password included (SSC answers "busy" with its own words), so that proves
 /// nothing about this one; nor does any other code, a timeout or a cancel.
-fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall {
+///
+/// A refusal from a server the zone sent the connection on to is still a
+/// wrong password for this form: the box empties and the saved password is
+/// not offered again here. Only the zone the player picked can say its saved
+/// password is wrong, so only its refusal deletes it.
+fn back_on_the_form(login: &mut Login, ended: LoginEnd) -> remember::Recall {
     login.came_back(
-        refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
-        true,
-    );
-    remember::Recall::default()
-}
-
-/// As [`back_on_the_form`], for a login the connection redirected: a refusal
-/// from the server redirected to empties the box like any wrong password, but
-/// says nothing about the saved password for the zone the player picked.
-fn back_on_the_form_from(
-    login: &mut Login,
-    refused: Option<u8>,
-    redirected: bool,
-) -> remember::Recall {
-    login.came_back(
-        refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
-        !redirected,
+        ended.refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
+        !ended.redirected,
     );
     remember::Recall::default()
 }
@@ -2212,13 +2206,21 @@ struct EnterGuard {
 }
 
 impl EnterGuard {
-    const FOR: std::time::Duration = std::time::Duration::from_millis(500);
+    const FOR: std::time::Duration = crate::game::ANSWER_WAIT;
 
     fn new(now: std::time::Instant, enter_held: bool) -> Self {
         Self {
             until: Some(now + Self::FOR),
             wait_release: enter_held,
         }
+    }
+
+    /// Whether the moment after the change is still running. A click on
+    /// Play is held back for it as Enter is -- the second click of a
+    /// double-click lands on the form the first one's refusal brought back
+    /// -- but not for a held Enter, which a click has nothing to do with.
+    fn holds(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
     }
 
     /// This frame's strokes, without Enter while it is held back.
@@ -2855,13 +2857,20 @@ mod saved_password_on_the_form {
         /// What a Play from these strokes sends: the zone and the password,
         /// once anything it waited for has come.
         fn play(&mut self, strokes: &[Stroke]) -> (String, String) {
+            let o = self.connect_with(strokes);
+            (o.server, o.password)
+        }
+
+        /// The connection a Play from these strokes asks for, once anything
+        /// it waited for has come.
+        fn connect_with(&mut self, strokes: &[Stroke]) -> ServerOptions {
             let mut choice = self.frame(strokes);
             let start = Instant::now();
             while choice.is_none() && start.elapsed() < Duration::from_secs(5) {
                 choice = self.frame_and_wait(&[]);
             }
             match choice {
-                Some(Choice::Connect(o)) => (o.server.clone(), o.password.clone()),
+                Some(Choice::Connect(o)) => *o,
                 _ => panic!("Play should connect"),
             }
         }
@@ -2880,7 +2889,13 @@ mod saved_password_on_the_form {
 
         /// The form back after a login, and nothing waited for.
         fn back_at_once(&mut self, refused: Option<u8>) {
-            self.recall = back_on_the_form(&mut self.login, refused);
+            self.recall = back_on_the_form(
+                &mut self.login,
+                LoginEnd {
+                    refused,
+                    redirected: false,
+                },
+            );
             self.hold = None;
             self.guard = EnterGuard::new(self.now, false);
         }
@@ -3691,6 +3706,41 @@ mod saved_password_on_the_form {
         assert_eq!(guard.filter(&[enter()], false, later).len(), 1, "released");
     }
 
+    /// A click on Play straight after the form comes back sends nothing
+    /// either, as Enter does not: the second click of a double-click on Play,
+    /// landing on the form the refusal brought back, would send the same
+    /// login again. Keys typed in that frame still go in. After that moment,
+    /// a click plays.
+    #[test]
+    fn a_click_on_play_straight_after_the_form_comes_back_sends_nothing() {
+        use oss_proto::s2c::login_code;
+        for refused in [Some(login_code::SERVER_BUSY), None] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back_at_once(refused);
+            assert!(f.click(Spot::Play, &[]).is_none(), "{refused:?}: at once");
+            f.idle(520);
+            match f.click(Spot::Play, &[]) {
+                Some(Choice::Connect(o)) => {
+                    assert_eq!((o.server.as_str(), o.password.as_str()), (A, SAVED));
+                }
+                other => panic!("{refused:?}: later, Play should connect: {other:?}"),
+            }
+        }
+        // A letter typed in the frame of a held-back click is not lost.
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("ab");
+        assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
+        f.back_at_once(Some(login_code::SERVER_BUSY));
+        assert!(f.click(Spot::Play, &[key('c')]).is_none());
+        assert_eq!(
+            f.login.password, "c",
+            "the key replaced the returned password"
+        );
+    }
+
     /// A stray letter on the saved password, then Enter, sends the letter: the
     /// stars visibly changed and the player pressed the keys. The saved
     /// password is kept.
@@ -3752,27 +3802,51 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "second".into()));
     }
 
-    /// A wrong-password refusal from a server the zone redirected to empties
-    /// the box, but neither deletes nor closes the picked zone's saved password.
+    /// A wrong-password refusal from a server the zone redirected to is a
+    /// wrong password like any other: the box empties and says so, and the
+    /// saved password is not put back on this form, where Play would send it
+    /// once more. It is not deleted either: the refusal came from another
+    /// server, and says nothing about the zone the player picked.
+    ///
+    /// The form comes back the way the app brings it back, from the
+    /// connection that was refused.
     #[test]
     fn a_redirected_servers_refusal_leaves_the_picked_zones_saved_password() {
         let (mut f, mem) = Form::with_both();
         f.filled();
-        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-        f.recall = back_on_the_form_from(&mut f.login, WRONG, true);
+        let mut opts = f.connect_with(&[enter()]);
+        assert_eq!((opts.server.as_str(), opts.password.as_str()), (A, SAVED));
+        // The connection as it stands once the zone sent it on to another
+        // server and that server refused the password. Built for a local
+        // address, so nothing is looked up, and never pumped: nothing is sent.
+        opts.server = "127.0.0.1:5000".into();
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        net.redirected = true;
+        net.refused = WRONG;
+        f.recall = back_on_the_form(&mut f.login, net.login_end());
         f.hold = None;
+        f.guard = EnterGuard::new(f.now, false);
+        assert!(f.login.password.is_empty(), "emptied");
         assert!(
-            f.login.password.is_empty(),
-            "emptied like any wrong password"
+            (f.login.error.as_deref()).is_some_and(|e| e.starts_with("Wrong password")),
+            "said: {:?}",
+            f.login.error
         );
-        f.wait_frames(30);
+        // Longer than the store takes to offer a saved password, and than
+        // anything holds Enter back.
+        f.wait_frames(80);
+        assert!(f.login.password.is_empty(), "not put back on this form");
+        assert!(f.login.recalled.is_none(), "not offered");
+        assert!(
+            !matches!(f.frame(&[enter()]), Some(Choice::Connect(_))),
+            "Play sends nothing"
+        );
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(SAVED),
             "not deleted"
         );
-        f.until(|l| l.password == SAVED);
-        assert_eq!(f.login.password, SAVED, "not closed: offered again");
     }
 
     /// A password typed over the saved one, let in and saved this run, then

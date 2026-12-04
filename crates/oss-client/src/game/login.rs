@@ -503,17 +503,19 @@ impl Login {
     /// was made for, not to the next one.
     ///
     /// `picked_zone` is false when the refusal came from a server the zone
-    /// redirected the connection to: it says nothing about the saved password
-    /// for the zone the player picked, so that is neither closed nor deleted.
+    /// redirected the connection to. The box empties all the same and the
+    /// saved password is not offered again on this form -- Play would only
+    /// send it there once more -- but it is not deleted: that server's
+    /// refusal says nothing about the zone the player picked.
     pub fn came_back(&mut self, wrong_password: bool, picked_zone: bool) {
         let who = self.account();
         if wrong_password {
             let saved_in_box = std::mem::take(&mut self.saved_in_box);
-            if picked_zone && let Some(who) = &who {
+            if let Some(who) = &who {
                 if !self.closed.contains(who) {
                     self.closed.push(who.clone());
                 }
-                if saved_in_box {
+                if picked_zone && saved_in_box {
                     self.forget = Some(who.clone());
                 }
             }
