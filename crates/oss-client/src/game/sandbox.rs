@@ -1497,6 +1497,33 @@ impl Sandbox {
                         self.world.fire_remote(i, w, &mut sim_events);
                     }
                 }
+                // A shot in a report that was out of order: fired from where that
+                // report says, the ship left where it is.
+                SessionEvent::PlayerShot(pid, pos) => {
+                    let Some(i) = self
+                        .world
+                        .ship_index(pid as u16)
+                        .filter(|_| pid as u16 != self.me_id)
+                    else {
+                        continue;
+                    };
+                    if pos.x < 0 || pos.y < 0 {
+                        continue;
+                    }
+                    let Some(w) = pos.weapon.and_then(remote_weapon) else {
+                        continue;
+                    };
+                    let rtt = self.net.as_ref().map_or(0, |n| n.session.rtt_ms());
+                    let age = remote_age(self.world.tick, &pos, rtt);
+                    self.world.fire_remote_from(
+                        i,
+                        &remote_state(&pos),
+                        age,
+                        pos.c2s_latency as u32,
+                        w,
+                        &mut sim_events,
+                    );
+                }
                 SessionEvent::Kill {
                     killer,
                     killed,
@@ -2338,7 +2365,7 @@ impl Sandbox {
         // Riding a host hidden for silence sends no position, as the original
         // client sends none while the host isn't synchronised (nullspace, MIT).
         if !self.spectating && !riding_hidden {
-            report_tick(&mut net.session, now, me, events);
+            report_tick(&mut net.session, now, self.world.tick, me, events);
         }
         for e in events {
             if let Event::GreenTaken { ship, x, y, prize } = e
@@ -2379,9 +2406,12 @@ impl Sandbox {
         let i = self.me_index();
         let Some(net) = self.net.as_mut() else { return };
         let now = net.now_ms();
-        if net.session.position_due(now) {
-            net.session
-                .send_position(now, &own_position(&self.world.ships[i], None));
+        if net.session.position_due_at(self.world.tick) {
+            net.session.send_position_at(
+                now,
+                self.world.tick,
+                &own_position(&self.world.ships[i], None),
+            );
         }
     }
 

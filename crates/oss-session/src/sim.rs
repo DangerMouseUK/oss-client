@@ -221,7 +221,10 @@ pub fn flashed(ship: &Ship, events: &[Event]) -> bool {
 /// or a respawn: its spawn packet carries the flash bit and goes out well before
 /// the next regular one was due. The packet restarts the regular interval, as a
 /// weapon packet does, and as nullspace does.
-pub fn report_tick(session: &mut Session, now_ms: u64, ship: &Ship, events: &[Event]) {
+///
+/// `tick` is the tick the ship has reached, which every packet is stamped with
+/// ([`Session::send_position_at`]).
+pub fn report_tick(session: &mut Session, now_ms: u64, tick: u32, ship: &Ship, events: &[Event]) {
     if flashed(ship, events) {
         session.flash();
     }
@@ -234,11 +237,11 @@ pub fn report_tick(session: &mut Session, now_ms: u64, ship: &Ship, events: &[Ev
     };
     for e in events {
         if let Some(w) = weapon_for(e, ship) {
-            session.send_position(now_ms, &position(Some(w)));
+            session.send_position_at(now_ms, tick, &position(Some(w)));
         }
     }
     if session.flash_pending() && ship.is_alive() && session.state() == State::Playing {
-        session.send_position(now_ms, &position(None));
+        session.send_position_at(now_ms, tick, &position(None));
     }
 }
 
@@ -436,7 +439,8 @@ mod tests {
         i: [oss_sim::ShipInput; 1],
     ) -> Vec<Event> {
         let ev = w.step(&i);
-        report_tick(s, now_ms, &w.ships[0], &ev);
+        let tick = s.server_ticks(now_ms);
+        report_tick(s, now_ms, tick, &w.ships[0], &ev);
         ev
     }
 
@@ -596,7 +600,8 @@ mod tests {
                 pos: w.ships[0].pos,
             },
         ];
-        report_tick(&mut s, 1_000, &w.ships[0], &events);
+        let tick = s.server_ticks(1_000);
+        report_tick(&mut s, 1_000, tick, &w.ships[0], &events);
         let after = sent(&sink);
         assert_eq!(after.len(), 2, "one packet per weapon, none of its own");
         assert!(after.iter().all(|p| p.2 != 0));
@@ -877,5 +882,36 @@ mod tests {
             longest <= 100.0 + 12.0 + 25.0 * 12.0 + 5.0,
             "longest frame {longest} ms"
         );
+    }
+
+    /// Each packet carries the tick its position belongs to, not the clock when
+    /// the frame sends it; one not newer than the last goes out a tick after it.
+    #[test]
+    fn packets_are_stamped_with_their_tick() {
+        let mut s = Session::new(crate::SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        let now_ms = 5_000_000;
+        let clock = s.server_ticks(now_ms);
+        s.send_position_at(now_ms, clock - 7, &OwnPosition::default());
+        assert_eq!(s.last_position_ticks, Some(clock - 7));
+        s.send_position_at(now_ms, clock - 7, &OwnPosition::default());
+        assert_eq!(s.last_position_ticks, Some(clock - 6), "a tick after");
+        s.send_position_at(now_ms, clock - 2, &OwnPosition::default());
+        assert_eq!(s.last_position_ticks, Some(clock - 2));
+    }
+
+    /// The regular update is due by the same tick count its stamps use: a world a
+    /// few ticks behind the session clock neither sends a packet a tick nor waits
+    /// longer than the interval.
+    #[test]
+    fn the_regular_update_is_due_on_the_stamps_clock() {
+        let mut s = Session::new(crate::SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        let interval = s.position_interval();
+        let now_ms = 5_000_000;
+        let world = s.server_ticks(now_ms) - 9;
+        s.send_position_at(now_ms, world, &OwnPosition::default());
+        assert!(!s.position_due_at(world + interval - 1));
+        assert!(s.position_due_at(world + interval));
     }
 }

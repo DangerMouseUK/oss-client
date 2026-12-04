@@ -565,6 +565,12 @@ pub enum SessionEvent {
     /// moments later), and the player's position by then is only the last of
     /// them.
     PlayerMoved(i16, RemotePosition),
+    /// A shot in a position report that was not taken (older than the last one,
+    /// or stamped implausibly far ahead): it is fired from where the report says,
+    /// and the ship stays where it is. The original client fires every weapon it
+    /// is sent, whatever the order (nullspace `WeaponManager::OnWeaponPacket`,
+    /// MIT); dropping the report whole lost the shot.
+    PlayerShot(i16, RemotePosition),
     ShipChanged {
         pid: i16,
         ship: u8,
@@ -1781,6 +1787,7 @@ impl Session {
             && now_ticks
                 .is_some_and(|now| pos.server_ticks.wrapping_sub(now) as i32 >= FUTURE_STAMP)
         {
+            self.shot_not_taken(pid, pos);
             return;
         }
         let shot = pos.weapon.is_some();
@@ -1797,12 +1804,20 @@ impl Session {
         if let Some(old) = self.last_report.get(&pid) {
             let newer = when(&pos).wrapping_sub(when(old)) as i32;
             if (-STAMP_RESYNC..0).contains(&newer) {
+                self.shot_not_taken(pid, pos);
                 return;
             }
         }
         p.position = Some(pos);
         self.last_report.insert(pid, pos);
         self.events.push_back(SessionEvent::PlayerMoved(pid, pos));
+    }
+
+    /// A report not taken still fires its shot ([`SessionEvent::PlayerShot`]).
+    fn shot_not_taken(&mut self, pid: i16, pos: RemotePosition) {
+        if pos.weapon.is_some() && self.players.contains_key(&pid) {
+            self.events.push_back(SessionEvent::PlayerShot(pid, pos));
+        }
     }
 
     /// One entry of an S2C `0x39`/`0x3A` batched position packet, which zones
@@ -1820,9 +1835,10 @@ impl Session {
     /// A large entry carries status bits 0-5 and keeps bits 6-7 from before, as
     /// the original does. A small entry carries no status, and differs from the
     /// original, which keeps the status it had: servers send a small entry only
-    /// while the player's status is 0, so it means 0. Kept, a cloak dropped or a
-    /// safe zone left since the last full report would stay shown until the next
-    /// one, up to a second or two later.
+    /// while the player's status is 0, any other status going as a large entry
+    /// (stealth and cloak included), so it means 0. Kept, a cloak or stealth
+    /// turned off, or a safe zone left, since the last full report would stay
+    /// shown until the next one, up to two seconds later.
     fn batched_position(
         &mut self,
         now_ticks: u32,
@@ -2503,10 +2519,18 @@ impl Session {
 
     /// Whether a regular position update is due.
     pub fn position_due(&self, now_ms: u64) -> bool {
+        self.position_due_at(self.server_ticks(now_ms))
+    }
+
+    /// [`Session::position_due`] at server tick `now`: for a game that stamps its
+    /// packets with the tick its simulation reached ([`Session::send_position_at`]),
+    /// so that the interval is counted on the same clock as the stamps. Counted on
+    /// the session clock instead, every tick the two differ by stretched or shrank
+    /// the interval: a packet a tick, or half the rate, for as long as they did.
+    pub fn position_due_at(&self, now: u32) -> bool {
         if self.state != State::Playing {
             return false;
         }
-        let now = self.server_ticks(now_ms);
         // Signed, because the last stamp can be *ahead* of the clock: when two
         // packets fall in one tick `send_position` stamps the second one a tick
         // later, which a weapon fired just after a routine update does all the
@@ -2546,8 +2570,22 @@ impl Session {
     /// A flash from [`Session::flash`] goes on this packet unless the ship is dead,
     /// in which case it waits for the first packet of a live ship. A flash already
     /// in `pos.status` is sent as given (except on a dead ship's packet).
+    ///
+    /// Stamped with the server clock now. A game sending a position its simulation
+    /// reached at some tick uses [`Session::send_position_at`].
     pub fn send_position(&mut self, now_ms: u64, pos: &OwnPosition) {
-        let mut time = self.server_ticks(now_ms);
+        let tick = self.server_ticks(now_ms);
+        self.send_position_at(now_ms, tick, pos);
+    }
+
+    /// [`Session::send_position`], stamped with `tick`: the server tick the
+    /// position belongs to. Stamped with the time the frame sends it instead, two
+    /// shots a fire delay apart could be stamped closer than that at a low frame
+    /// rate, and a long frame made a ship moving at speed look as if it jumped.
+    /// A stamp not newer than the last one sent goes out a tick after it, since
+    /// the server drops one that isn't newer.
+    pub fn send_position_at(&mut self, now_ms: u64, tick: u32, pos: &OwnPosition) {
+        let mut time = tick & 0x7FFF_FFFF;
         // The server drops updates that aren't newer than the last one.
         if let Some(last) = self.last_position_ticks
             && (time.wrapping_sub(last) as i32) <= 0
@@ -3491,6 +3529,28 @@ mod tests {
         assert_eq!((p.x, p.bounty, p.energy), (70, 77, Some(900)));
     }
 
+    /// A small entry means status 0: servers send one only then, so stealth and
+    /// cloak turned off since the last full report show as off at once.
+    #[test]
+    fn a_small_batched_entry_means_status_0() {
+        use oss_proto::position::status;
+        let (mut s, now_ms, now) = batch_session();
+        let mut full = Vec::new();
+        oss_proto::S2CPosition {
+            time: (now - 30) as u16,
+            x: 50,
+            player_id: 3,
+            status: status::STEALTH | status::CLOAK | status::SAFEZONE | status::FLASH,
+            ..Default::default()
+        }
+        .encode(&mut full);
+        s.handle_packet(now_ms, &full);
+        assert!(moved(&mut s));
+        s.handle_packet(now_ms, &batched_small(&[(3, motion(now - 20, 70, 0, 0))]));
+        assert!(moved(&mut s));
+        assert_eq!(s.player(3).unwrap().position.unwrap().status, 0);
+    }
+
     /// The first report of a player can be a batched one: nothing to keep, so
     /// bounty 0 and no energy until a full report says.
     #[test]
@@ -3764,6 +3824,32 @@ mod tests {
         s.players.insert(3, player(3));
         s.handle_packet(now_ms, &small_position(3, (now - 50) as u16, 200));
         assert!(moved(&mut s));
+    }
+
+    /// A shot in a report that is out of order is not lost: the report isn't
+    /// taken, but its shot comes out as its own event, from where it says.
+    #[test]
+    fn an_out_of_order_shot_still_fires() {
+        let (mut s, now_ms, now) = batch_session();
+        s.handle_packet(now_ms, &small_position(3, now as u16, 100));
+        assert_eq!(moves(&mut s).len(), 1);
+        s.handle_packet(now_ms, &weapon_report((now - 20) as u16, 50));
+        let mut shots = Vec::new();
+        let mut moved = false;
+        while let Some(e) = s.poll_event() {
+            match e {
+                SessionEvent::PlayerShot(3, pos) => shots.push(pos),
+                SessionEvent::PlayerMoved(3, _) => moved = true,
+                _ => {}
+            }
+        }
+        assert!(!moved, "the older report is not taken");
+        assert_eq!(shots.len(), 1, "but its shot is");
+        assert_eq!(shots[0].x, 50);
+        assert_eq!(s.player(3).unwrap().position.unwrap().x, 100);
+        // A report without a shot, out of order, gives nothing.
+        s.handle_packet(now_ms, &small_position(3, (now - 30) as u16, 60));
+        assert!(s.poll_event().is_none());
     }
 
     #[test]
