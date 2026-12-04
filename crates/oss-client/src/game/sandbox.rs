@@ -2279,7 +2279,6 @@ impl Sandbox {
         self.message(format!("Entered arena {arena}."), color::GREEN);
     }
 
-    /// Adds an LVZ file's objects (logged and skipped if it doesn't parse).
     /// How the login on this game's connection ended: a redirect followed
     /// in the game can end in a refusal from the server it led to. Nothing
     /// for a game with no connection.
@@ -2297,6 +2296,7 @@ impl Sandbox {
         }
     }
 
+    /// Adds an LVZ file's objects (logged and skipped if it doesn't parse).
     pub fn load_lvz(&mut self, name: &str, data: &[u8]) {
         match self.lvz.add_file(name, data, self.clock) {
             // The shown count is the useful half: an object whose mode is

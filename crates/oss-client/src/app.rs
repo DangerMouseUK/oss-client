@@ -3802,51 +3802,408 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "second".into()));
     }
 
-    /// A wrong-password refusal from a server the zone redirected to is a
-    /// wrong password like any other: the box empties and says so, and the
-    /// saved password is not put back on this form, where Play would send it
-    /// once more. It is not deleted either: the refusal came from another
-    /// server, and says nothing about the zone the player picked.
-    ///
-    /// The form comes back the way the app brings it back, from the
-    /// connection that was refused.
-    #[test]
-    fn a_redirected_servers_refusal_leaves_the_picked_zones_saved_password() {
-        let (mut f, mem) = Form::with_both();
-        f.filled();
-        let mut opts = f.connect_with(&[enter()]);
-        assert_eq!((opts.server.as_str(), opts.password.as_str()), (A, SAVED));
-        // The connection as it stands once the zone sent it on to another
-        // server and that server refused the password. Built for a local
-        // address, so nothing is looked up, and never pumped: nothing is sent.
-        opts.server = "127.0.0.1:5000".into();
-        let mut net =
-            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
-        net.redirected = true;
-        net.refused = WRONG;
+    /// A zone that refuses every login with `code`, over real UDP, and keeps
+    /// the passwords it was sent.
+    struct Refuser {
+        socket: std::net::UdpSocket,
+        net: oss_net::Server<std::net::SocketAddr>,
+        code: u8,
+        start: Instant,
+        passwords: Vec<String>,
+    }
+
+    impl Refuser {
+        fn bind(code: u8) -> Self {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            socket.set_nonblocking(true).expect("nonblocking");
+            let mut net = oss_net::Server::new(oss_net::Config::server());
+            net.add_acceptor(Box::new(oss_net::VieAcceptor::default()));
+            Self {
+                socket,
+                net,
+                code,
+                start: Instant::now(),
+                passwords: Vec::new(),
+            }
+        }
+
+        fn addr(&self) -> std::net::SocketAddrV4 {
+            match self.socket.local_addr().expect("addr") {
+                std::net::SocketAddr::V4(a) => a,
+                _ => panic!("v4"),
+            }
+        }
+
+        fn pump(&mut self) {
+            use oss_proto::Packet;
+            let mut buf = vec![0u8; 2048];
+            loop {
+                match self.socket.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        let now = self.start.elapsed().as_millis() as u64;
+                        self.net.handle_datagram(now, from, &buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => continue,
+                }
+            }
+            let now = self.start.elapsed().as_millis() as u64;
+            self.net.tick(now);
+            while let Some((from, ev)) = self.net.poll_event() {
+                if let oss_net::Event::Packet(p) = ev
+                    && let Ok(oss_proto::C2SPacket::Login(l)) = oss_proto::C2SPacket::decode(&p)
+                {
+                    self.passwords
+                        .push(l.password.to_str().unwrap_or("?").trim().to_string());
+                    let mut out = Vec::new();
+                    oss_proto::s2c::LoginResponse {
+                        code: self.code,
+                        server_version: 134,
+                        ..Default::default()
+                    }
+                    .encode(&mut out);
+                    self.net.send(&from, &out, true);
+                }
+            }
+            while let Some((to, d)) = self.net.poll_transmit() {
+                let _ = self.socket.send_to(&d, to);
+            }
+        }
+    }
+
+    /// A store that counts what is asked of it.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemoryStore,
+        forgets: Mutex<Vec<String>>,
+        saves: Mutex<Vec<String>>,
+    }
+
+    impl PasswordStore for Counting {
+        fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+            self.saves.lock().expect("s").push(who.to_string());
+            self.inner.save(who, password)
+        }
+        fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+            self.inner.load(who)
+        }
+        fn forget(&self, who: &str) -> Result<(), StoreError> {
+            self.forgets.lock().expect("f").push(who.to_string());
+            self.inner.forget(who)
+        }
+    }
+
+    /// A form on the zone at `address`, a real one, with SAVED kept for it.
+    fn form_on(address: &str) -> (Form, Arc<Counting>) {
+        let store = Arc::new(Counting::default());
+        store
+            .inner
+            .save(&account("Pilot", address), SAVED)
+            .expect("saved");
+        let mut f = Form::new(store.clone());
+        f.login.server = address.into();
+        f.browser.zones = vec![zone("A", address), zone("B", B)];
+        (f, store)
+    }
+
+    /// Pumps the connection and the zones until the connection fails or is
+    /// ready, as the connecting screen does (`conn.net.pump()` each frame).
+    fn pump_to_the_end(
+        net: &mut Online,
+        a: Option<&mut oss_session::test_zone::TestZone>,
+        refuser: &mut Refuser,
+    ) {
+        let mut a = a;
+        let start = Instant::now();
+        while net.error.is_none() && !net.ready() && start.elapsed() < Duration::from_secs(40) {
+            if let Some(a) = a.as_mut() {
+                a.pump();
+            }
+            refuser.pump();
+            net.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The form back the way `App::frame` brings it back from the connecting
+    /// screen (app.rs, `(Some(mut login), err)`): the error, then
+    /// `back_on_the_form(&mut login, net.login_end())`, a new guard.
+    fn back_as_the_app_does(f: &mut Form, net: &Online, give_up: Option<String>) {
+        f.login.error = net.error.clone().or(give_up);
         f.recall = back_on_the_form(&mut f.login, net.login_end());
         f.hold = None;
         f.guard = EnterGuard::new(f.now, false);
-        assert!(f.login.password.is_empty(), "emptied");
-        assert!(
-            (f.login.error.as_deref()).is_some_and(|e| e.starts_with("Wrong password")),
-            "said: {:?}",
-            f.login.error
+    }
+
+    /// Over the wire: zone A lets the login in and sends the connection on
+    /// to zone B, which refuses the password as wrong. The form comes back
+    /// empty and says so; neither Enter nor a click on Play sends anything
+    /// more; the saved password for A is not offered again on this form --
+    /// though another name is, and a new form offers it again -- and it is
+    /// not deleted.
+    #[test]
+    fn a_wrong_password_from_the_server_a_redirect_led_to() {
+        let settings = oss_sim::ArenaSettings::default().to_client_settings();
+        let mut a = oss_session::test_zone::TestZone::bind("127.0.0.1:0", "t.lvl", &[], &settings)
+            .expect("zone a");
+        let mut b = Refuser::bind(oss_proto::s2c::login_code::BAD_PASSWORD);
+        a.redirect_to(Some((b.addr(), None)));
+        let addr_a = a.local_addr().expect("a").to_string();
+        let addr_b = b.addr().to_string();
+
+        let (mut f, store) = form_on(&addr_a);
+        f.filled();
+        assert!(f.login.saved_in_box, "the saved password, untouched");
+        let opts = f.connect_with(&[enter()]);
+        assert_eq!(
+            (opts.server.as_str(), opts.password.as_str()),
+            (addr_a.as_str(), SAVED)
         );
-        // Longer than the store takes to offer a saved password, and than
-        // anything holds Enter back.
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        pump_to_the_end(&mut net, Some(&mut a), &mut b);
+
+        assert!(net.error.is_some(), "refused: {:?}", net.status);
+        assert!(net.redirected, "followed the redirect");
+        assert_eq!(net.refused, WRONG);
+        assert_eq!(net.connection().0, addr_b, "the connection is zone B's now");
+        assert_eq!(b.passwords, vec![SAVED.to_string()], "B got it once");
+        assert_eq!(
+            net.login_end(),
+            LoginEnd {
+                refused: WRONG,
+                redirected: true
+            }
+        );
+
+        back_as_the_app_does(&mut f, &net, None);
+        assert!(f.login.password.is_empty(), "emptied");
+        let said = f.login.error.clone().unwrap_or_default();
+        assert!(said.starts_with("Wrong password"), "said: {said:?}");
+        // At once: Enter and a click on Play send nothing.
+        assert!(f.frame(&[enter()]).is_none());
+        assert!(f.click(Spot::Play, &[]).is_none());
         f.wait_frames(80);
-        assert!(f.login.password.is_empty(), "not put back on this form");
-        assert!(f.login.recalled.is_none(), "not offered");
+        assert!(f.login.password.is_empty(), "not put back");
+        assert!(f.login.recalled.is_none());
+        assert!(!matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
+        assert!(!matches!(
+            f.click(Spot::Play, &[]),
+            Some(Choice::Connect(_))
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        remember::finish_pending(Duration::from_secs(2));
         assert!(
-            !matches!(f.frame(&[enter()]), Some(Choice::Connect(_))),
-            "Play sends nothing"
+            store.forgets.lock().expect("f").is_empty(),
+            "nothing forgotten: {:?}",
+            store.forgets.lock().expect("f")
         );
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
-            Some(SAVED),
-            "not deleted"
+            store
+                .load(&account("Pilot", &addr_a))
+                .expect("read")
+                .as_deref(),
+            Some(SAVED)
         );
+        assert_eq!(b.passwords.len(), 1, "nothing more went to B");
+
+        // Another zone and back: still not offered on this form.
+        f.walk_to_zone_b();
+        f.wait_frames(80);
+        f.login.server = addr_a.clone();
+        f.wait_frames(80);
+        assert!(f.login.password.is_empty(), "back on A: still not offered");
+        // Another name on the same zone is its own account: offered.
+        store
+            .inner
+            .save(&account("Other", &addr_a), "OtherPw99")
+            .expect("saved");
+        f.login.name = "Other".into();
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, "OtherPw99");
+        // A new form (a restart builds one from the file, which keeps no
+        // refusals): offered again.
+        let mut fresh = Form::new(store.clone());
+        fresh.login.server = addr_a.clone();
+        fresh.filled();
+        assert_eq!(fresh.login.password, SAVED, "a new form offers it again");
+        // A typed password that the zone lets in reopens the account.
+        f.login.name = "Pilot".into();
+        f.wait_frames(80);
+        assert!(f.login.password.is_empty());
+        f.login.focus_on(Field::Password);
+        f.type_text("typed1");
+        assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
+        f.login.accepted();
+        assert!(f.login.closed.is_empty(), "open again once let in");
+    }
+
+    /// Over the wire, the zone picked refusing the password as wrong itself:
+    /// the untouched saved password is deleted, as before.
+    #[test]
+    fn a_wrong_password_from_the_zone_picked_deletes_the_saved_one() {
+        let mut a = Refuser::bind(oss_proto::s2c::login_code::BAD_PASSWORD);
+        let addr_a = a.addr().to_string();
+        let (mut f, store) = form_on(&addr_a);
+        f.filled();
+        let opts = f.connect_with(&[enter()]);
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        pump_to_the_end(&mut net, None, &mut a);
+        assert_eq!(
+            net.login_end(),
+            LoginEnd {
+                refused: WRONG,
+                redirected: false
+            }
+        );
+        back_as_the_app_does(&mut f, &net, None);
+        assert!(f.login.password.is_empty());
+        assert!(
+            f.login
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Wrong password"))
+        );
+        f.wait_frames(80);
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(
+            *store.forgets.lock().expect("f"),
+            vec![account("Pilot", &addr_a)]
+        );
+        assert_eq!(store.load(&account("Pilot", &addr_a)).expect("read"), None);
+        assert!(f.login.password.is_empty());
+    }
+
+    /// The server a redirect led to refuses with something other than a
+    /// wrong password (busy): nothing is emptied, closed or deleted.
+    #[test]
+    fn a_busy_answer_after_a_redirect_is_not_a_wrong_password() {
+        let settings = oss_sim::ArenaSettings::default().to_client_settings();
+        let mut a = oss_session::test_zone::TestZone::bind("127.0.0.1:0", "t.lvl", &[], &settings)
+            .expect("zone a");
+        let mut b = Refuser::bind(oss_proto::s2c::login_code::SERVER_BUSY);
+        a.redirect_to(Some((b.addr(), None)));
+        let addr_a = a.local_addr().expect("a").to_string();
+        let (mut f, store) = form_on(&addr_a);
+        f.filled();
+        let opts = f.connect_with(&[enter()]);
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        pump_to_the_end(&mut net, Some(&mut a), &mut b);
+        assert!(net.redirected && net.refused == Some(oss_proto::s2c::login_code::SERVER_BUSY));
+        back_as_the_app_does(&mut f, &net, None);
+        assert_eq!(f.login.password, SAVED, "back with what was sent");
+        assert!(f.login.closed.is_empty());
+        f.wait_frames(80);
+        assert!(store.forgets.lock().expect("f").is_empty());
+    }
+
+    /// The in-game shape (`App::frame`: `game.login_end()`, then
+    /// `back_to_front_end(ended)`, which clears the error and calls
+    /// `back_on_the_form`): zone A let the login in and the password was
+    /// saved by `entered`; a redirect followed in the game ended in a real
+    /// 0x02 from B.
+    #[test]
+    fn a_wrong_password_after_a_redirect_in_the_game() {
+        let settings = oss_sim::ArenaSettings::default().to_client_settings();
+        let mut a = oss_session::test_zone::TestZone::bind("127.0.0.1:0", "t.lvl", &[], &settings)
+            .expect("zone a");
+        let mut b = Refuser::bind(oss_proto::s2c::login_code::BAD_PASSWORD);
+        a.redirect_to(Some((b.addr(), None)));
+        let addr_a = a.local_addr().expect("a").to_string();
+        let (mut f, store) = form_on(&addr_a);
+        f.filled();
+        let opts = f.connect_with(&[enter()]);
+        // Zone A let the login in: what `App::frame` does on `net.ready()`.
+        let dyn_store: Arc<dyn PasswordStore> = store.clone();
+        let saving = entered(
+            &mut f.login,
+            Some(&dyn_store),
+            Some(oss_proto::s2c::login_code::OK),
+            Some("Pilot"),
+        );
+        assert!(saving.is_some() && f.login.saved_in_box);
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        pump_to_the_end(&mut net, Some(&mut a), &mut b);
+        let ended = net.login_end();
+        assert_eq!(
+            ended,
+            LoginEnd {
+                refused: WRONG,
+                redirected: true
+            }
+        );
+        // back_to_front_end
+        f.login.error = None;
+        f.recall = back_on_the_form(&mut f.login, ended);
+        f.hold = None;
+        f.guard = EnterGuard::new(f.now, false);
+        assert!(f.login.password.is_empty());
+        assert_eq!(f.login.error.as_deref(), Some("Wrong password"));
+        f.wait_frames(80);
+        assert!(f.login.password.is_empty());
+        remember::finish_pending(Duration::from_secs(2));
+        assert!(store.forgets.lock().expect("f").is_empty());
+        assert_eq!(
+            store
+                .load(&account("Pilot", &addr_a))
+                .expect("read")
+                .as_deref(),
+            Some(SAVED)
+        );
+    }
+
+    /// A click on Play at the edges of the moment: held back at 499 ms, plays
+    /// at 500 ms; a click held back does not swallow the next one; the other
+    /// buttons act at once; and Enter held from before holds back Enter only.
+    #[test]
+    fn a_click_on_play_at_the_edges_of_the_moment() {
+        use oss_proto::s2c::login_code;
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back_at_once(Some(login_code::SERVER_BUSY));
+        let t0 = f.now;
+        let at = |f: &mut Form, ms: u64, spot: Spot| {
+            f.now = t0 + Duration::from_millis(ms) - Duration::from_millis(16);
+            f.click(spot, &[])
+        };
+        assert!(at(&mut f, 1, Spot::Play).is_none());
+        assert!(at(&mut f, 250, Spot::Play).is_none());
+        assert!(at(&mut f, 499, Spot::Play).is_none(), "499 ms: held");
+        assert!(
+            matches!(at(&mut f, 500, Spot::Play), Some(Choice::Connect(_))),
+            "500 ms: plays"
+        );
+        // No Enter was ever pressed, so `filter` never cleared the guard:
+        // a click is still let through long after.
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back_at_once(None);
+        assert!(f.click(Spot::Play, &[]).is_none());
+        f.idle(5000);
+        assert!(matches!(f.click(Spot::Play, &[]), Some(Choice::Connect(_))));
+        // The other buttons act at once (not logins).
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.back_at_once(None);
+        assert!(matches!(f.click(Spot::Quit, &[]), Some(Choice::Quit)));
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.back_at_once(None);
+        assert!(matches!(f.click(Spot::Sandbox, &[]), Some(Choice::Sandbox)));
+        // Enter held from before the form came back, past 500 ms: Enter is
+        // still held back, a click on Play is not.
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back_at_once(None);
+        f.guard = EnterGuard::new(f.now, true);
+        f.idle(600);
+        assert!(matches!(f.click(Spot::Play, &[]), Some(Choice::Connect(_))));
     }
 
     /// A password typed over the saved one, let in and saved this run, then

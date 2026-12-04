@@ -379,14 +379,6 @@ impl Prompt {
         }
     }
 
-    /// Applies one frame of keystrokes.
-    ///
-    /// Typing goes into the picked field and Backspace (held or not) takes
-    /// from it. On a row of tick boxes or round buttons, Left and Right move
-    /// along it and Space ticks or chooses. Tab, Shift-Tab and Up and Down
-    /// move between lines. Enter answers yes and Esc no. The new-account
-    /// question, which has nothing to type in, also takes Y and N, as the
-    /// buttons of the Windows message box it copies do.
     /// Whether the box's notes, run together, contain `text`.
     #[cfg(test)]
     pub fn says(&self, text: &str) -> bool {
@@ -408,8 +400,16 @@ impl Prompt {
             && self.appeared.is_none_or(|at| now < at + super::ANSWER_WAIT)
     }
 
-    /// This frame's keys, at `now`. Esc is a no at any time after the first
-    /// frame: it makes nothing and leaves the zone.
+    /// Applies one frame of keystrokes, pressed at `now`.
+    ///
+    /// Typing goes into the picked field and Backspace (held or not) takes
+    /// from it. On a row of tick boxes or round buttons, Left and Right move
+    /// along it and Space ticks or chooses. Tab, Shift-Tab and Up and Down
+    /// move between lines. Enter answers yes and Esc no. The new-account
+    /// question, which has nothing to type in, also takes Y and N, as the
+    /// buttons of the Windows message box it copies do -- but not until a
+    /// moment after it appears, nor Enter. Esc is a no at any time after the
+    /// first frame: it makes nothing and leaves the zone.
     pub fn input(&mut self, strokes: &[Stroke], shift: bool, now: Instant) -> Option<Answer> {
         if self.appeared.is_none() {
             self.appeared = Some(now);
@@ -799,6 +799,59 @@ mod tests {
         assert_eq!(p.input(&yes, false, at(0)), None);
         let held = [Stroke::press(KeyCode::KeyY).typing('y').repeated(true)];
         assert_eq!(p.input(&held, false, at(600)), None, "a repeat");
+    }
+
+    /// The question at the edges of the moment: nothing at 499 ms, an answer
+    /// at 500 ms. Esc leaves at once after the first frame, whatever came
+    /// with it. The registration form does not wait.
+    #[test]
+    fn the_question_at_the_edges_of_the_moment_and_esc() {
+        use winit::keyboard::KeyCode;
+        let yes = [Stroke::press(KeyCode::KeyY).typing('y')];
+        let no = [Stroke::press(KeyCode::KeyN).typing('n')];
+        let esc = [Stroke::press(KeyCode::Escape)];
+        let spots = vec![
+            (Rect::new(0.0, 20.0, 40.0, 13.0), Spot::Yes),
+            (Rect::new(50.0, 20.0, 40.0, 13.0), Spot::No),
+        ];
+        // 499 ms: nothing. 500 ms: answers.
+        let mut p = Prompt::new_account(None, None);
+        p.spots = spots.clone();
+        assert_eq!(p.input(&[], false, at(0)), None);
+        assert_eq!(p.input(&yes, false, at(499)), None);
+        assert_eq!(p.input(&no, false, at(499)), None);
+        assert_eq!(p.click(10.0, 25.0, at(499)), None);
+        assert_eq!(p.click(60.0, 25.0, at(499)), None);
+        assert_eq!(p.click(10.0, 25.0, at(500)), Some(Answer::Create));
+        let mut p = Prompt::new_account(None, None);
+        assert_eq!(p.input(&[], false, at(0)), None);
+        assert_eq!(p.input(&no, false, at(500)), Some(Answer::Cancel));
+        // A click before any input call (the app always calls input first).
+        let mut p = Prompt::new_account(None, None);
+        p.spots = spots.clone();
+        assert_eq!(p.click(10.0, 25.0, at(0)), None, "never shown: too soon");
+        assert_eq!(p.click(10.0, 25.0, at(9000)), None, "still never shown");
+        // Esc: not in the first frame, at once after it.
+        let mut p = Prompt::new_account(None, None);
+        assert_eq!(p.input(&esc, false, at(0)), None, "first frame: dropped");
+        assert_eq!(p.input(&esc, false, at(16)), Some(Answer::Cancel));
+        // A held-back answer does not swallow a later one, and held-back
+        // keys in the same frame as Esc do not stop Esc.
+        let mut p = Prompt::new_account(None, None);
+        assert_eq!(p.input(&[], false, at(0)), None);
+        let y_then_esc = [yes[0], esc[0]];
+        assert_eq!(p.input(&y_then_esc, false, at(100)), Some(Answer::Cancel));
+        // The registration form is not held: its fields take keys at once,
+        // and its Yes/No clicks act at once.
+        let mut p = Prompt::registration();
+        assert_eq!(p.input(&[], false, at(0)), None);
+        p.input(&typed("a@b.co"), false, at(16));
+        assert_eq!(p.text(EMAIL), "a@b.co");
+        p.spots = spots;
+        assert!(matches!(p.click(10.0, 25.0, at(32)), Some(Answer::Send(_))));
+        let mut p = Prompt::registration();
+        assert_eq!(p.input(&[], false, at(0)), None);
+        assert_eq!(p.input(&esc, false, at(16)), Some(Answer::Disconnect));
     }
 
     fn typed(s: &str) -> Vec<Stroke> {
