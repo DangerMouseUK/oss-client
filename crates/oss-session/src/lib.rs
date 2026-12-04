@@ -145,8 +145,14 @@ impl LoginTail {
     /// and at 85 a random number it chose once at install and keeps in the
     /// registry. It writes nothing from 89 on: no zone address and no port.
     /// Four logins by that client, recorded and decrypted on 2026-11-14,
-    /// carry exactly these values. (The redirect id at 95 is the session's,
-    /// and zero unless a redirect was followed, which that client never is.)
+    /// carry exactly these values. (The redirect id at 95 is the session's
+    /// own. It is zero unless this client followed a redirect, and the 1.34
+    /// client follows none.)
+    ///
+    /// **Two more things that client can do are not copied.** It reports
+    /// another connection type than 4 while a dial-up connection is open. And
+    /// it writes zero in place of 444 and 555 if its start-up never finished
+    /// loading its files, in which case it does not get as far as a login.
     ///
     /// **Offset 73 is the machine id folded to a word.** The client computes
     /// it once at start-up and ORs in any bit in which the machine id differs
@@ -824,7 +830,7 @@ impl Session {
     /// leaves both at zero, as the SubSpace 1.34 client does (see
     /// `LoginTail::subspace`), whatever is set here.
     ///
-    /// That form's tail reports both, and some servers read them: a zero
+    /// The Continuum form's tail reports both, and some servers read them: a zero
     /// server address together with a zero port is taken to mean a SOCKS5
     /// proxy, and the port is compared with the datagram's source port to
     /// detect NAT. **That is the Subspace Server .NET model, and it is the only
