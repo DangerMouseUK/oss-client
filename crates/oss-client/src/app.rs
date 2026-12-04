@@ -483,6 +483,7 @@ impl App {
             }
         };
         login.error = None;
+        login.came_back(true);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
         run.screen = Screen::Login(Box::new(LoginScreen {
             login,
@@ -703,9 +704,16 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
+                let held = |k| self.input.held(k);
+                let text = key_text(
+                    event.text.as_deref().unwrap_or(""),
+                    self.input.ctrl(),
+                    held(KeyCode::AltLeft) || held(KeyCode::AltRight),
+                    held(KeyCode::SuperLeft) || held(KeyCode::SuperRight),
+                );
                 self.input.window_key(
                     code,
-                    event.text.as_deref().unwrap_or(""),
+                    text,
                     event.state == ElementState::Pressed,
                     event.repeat,
                     is_synthetic,
@@ -895,14 +903,6 @@ impl App {
             ls.browser.pump();
             // The Remember line appears once the store has said it is there.
             self.vault.poll();
-            ls.login.set_vault(self.vault.store().is_some());
-            if let Some(store) = self.vault.store() {
-                ls.recall
-                    .tick(&mut ls.login, &store, std::time::Instant::now());
-                if let Some(who) = ls.login.take_forget() {
-                    crate::game::remember::forget(&store, who);
-                }
-            }
             // While the options are up they have the keyboard; the screen underneath
             // would otherwise take every character into whichever field has focus.
             let strokes = if self.settings.is_some() {
@@ -912,125 +912,32 @@ impl App {
                 self.input.take_strokes()
             };
             self.input.take_edges();
-            // The list owns Up/Down and the rest of its keys while it has the focus.
-            // Whichever row they walk to fills in the Zone field; a key that only
-            // passes through the list, Tab above all, leaves the field alone. Enter
-            // and Esc belong to the screen, and the form below answers them.
-            if ls.login.focused() == crate::game::login::Field::Zones {
-                ls.browser.form_keys(&mut ls.login, &strokes);
-            }
             // A click, against the regions the last frame drew. The keyboard is
             // untouched by this: clicking a field focuses it exactly as tabbing
             // to it does, so everything that worked before still does.
             let clicked = std::mem::take(&mut self.clicked);
-            let mut pointed = None;
-            if clicked && self.settings.is_none() {
-                pointed = cursor.and_then(|(mx, my)| ls.spots.at(mx, my));
-                match pointed {
-                    Some(Spot::Field(field)) => {
-                        ls.login.focus_on(field);
-                        if field == crate::game::login::Field::Remember {
-                            ls.login.toggle_remember();
-                        }
-                    }
-                    // Picking a ship takes the focus with it, so that choosing
-                    // the one you already have still shows something: the
-                    // heading's name turns yellow and its line lights up.
-                    // Without that, clicking Spectator while already
-                    // spectating set spectator to spectator and the screen
-                    // said nothing at all -- which is indistinguishable from a
-                    // click that missed.
-                    Some(Spot::Ship(kind)) => {
-                        ls.login.ship = kind;
-                        ls.login.focus_on(crate::game::login::Field::Ship);
-                    }
-                    Some(Spot::Spectate) => {
-                        ls.login.ship = oss_session::SPECTATOR;
-                        ls.login.focus_on(crate::game::login::Field::Ship);
-                    }
-                    Some(Spot::Zone(row)) => {
-                        ls.browser.select(row);
-                        ls.login.focus_zones();
-                        if let Some(z) = ls.browser.zones.get(row) {
-                            ls.login.server.clone_from(&z.address);
-                            ls.login.error = None;
-                        }
-                    }
-                    Some(Spot::RefreshZones)
-                    | Some(Spot::Play)
-                    | Some(Spot::Quit)
-                    | Some(Spot::Options)
-                    | Some(Spot::Sandbox)
-                    | None => {}
-                }
-            }
-            let mut choice = match pointed {
-                // The four that are choices rather than changes go through the
-                // same door the keys do, so neither can do something the other
-                // cannot.
-                Some(Spot::Play) => ls.login.play(),
-                Some(Spot::Quit) => Some(Choice::Quit),
-                Some(Spot::Options) => Some(Choice::Options),
-                Some(Spot::Sandbox) => Some(Choice::Sandbox),
-                Some(Spot::RefreshZones) => Some(Choice::RefreshZones),
-                _ => ls.login.input(&strokes, self.input.shift()),
+            let pointed = if clicked && self.settings.is_none() {
+                cursor.and_then(|(mx, my)| ls.spots.at(mx, my))
+            } else {
+                None
             };
-            // A waiting Play gives way to the player's next key or click: the
-            // form is theirs from then on. Without this, a character typed while
-            // it waited filled the box, and the Play went off with that one
-            // character as the password. The OS repeating a key still held is
-            // not a next key, or a held Enter would cancel its own Play.
-            if ls.hold.is_some() && remember::Hold::interrupted(clicked, &strokes) {
-                ls.hold = None;
-                ls.held_for_command_line = false;
-                ls.login.error = None;
-            }
-            // A password filled in for one zone never goes to another: the zone
-            // may have changed in this very frame, after the store's last look.
-            // Play is then made again from the form as it now stands.
-            if matches!(choice, Some(Choice::Connect(_))) && ls.recall.follow(&mut ls.login) {
-                choice = ls.login.play();
-            }
-            // Play with the password box empty while the store may still be
-            // looking up a saved password for this name and zone: wait for it.
-            let now = std::time::Instant::now();
-            if matches!(choice, Some(Choice::Connect(_)))
-                && remember::Hold::needed(&ls.login, &ls.recall, &self.vault)
-            {
-                log::info!("Play waits for the password store to look up a saved password");
-                ls.hold = Some(remember::Hold::new(now, remember::IfNone::Play));
-                ls.held_for_command_line = false;
-                ls.login.error = Some("Looking for a saved password...".into());
-                choice = None;
-            }
-            let mut from_command_line = false;
-            if choice.is_none()
-                && let Some(hold) = ls.hold
-            {
-                match hold.verdict(&ls.login, &ls.recall, &self.vault, now) {
-                    remember::Verdict::Wait => {}
-                    remember::Verdict::Play => {
-                        ls.hold = None;
-                        from_command_line = std::mem::take(&mut ls.held_for_command_line);
-                        choice = ls.login.play();
-                    }
-                    remember::Verdict::Stay => {
-                        ls.hold = None;
-                        ls.held_for_command_line = false;
-                        // A missing name or a zone with no port says so, as
-                        // Play would; otherwise the password box is waiting.
-                        if ls.login.play().is_some() {
-                            log::info!(
-                                "no password saved for this name and zone: waiting for one \
-                                 to be typed"
-                            );
-                            ls.login.focus_on(crate::game::login::Field::Password);
-                            ls.login.error =
-                                Some("Type the zone's password, then press Enter".into());
-                        }
-                    }
-                }
-            }
+            let (choice, from_command_line) = form_frame(
+                FormParts {
+                    login: &mut ls.login,
+                    recall: &mut ls.recall,
+                    browser: &mut ls.browser,
+                    hold: &mut ls.hold,
+                    held_for_command_line: &mut ls.held_for_command_line,
+                },
+                &self.vault,
+                FormInput {
+                    strokes: &strokes,
+                    shift: self.input.shift(),
+                    clicked,
+                    pointed,
+                    now: std::time::Instant::now(),
+                },
+            );
             match choice {
                 Some(Choice::Options) => {
                     self.settings = Some(SettingsUi::new(current_config(&self.options)));
@@ -1176,10 +1083,9 @@ impl App {
                 match (login, failed) {
                     (Some(mut login), err) => {
                         login.error = err.or(give_up);
-                        // Not asked again for this name and zone: a player who
-                        // clears the box to retype a refused password must not
-                        // find the saved one back in it.
-                        let recall = crate::game::remember::Recall::after_attempt(&login);
+                        // Did not get in: a saved password offered for this
+                        // name and zone is not offered again on this form.
+                        login.came_back(false);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -1188,7 +1094,7 @@ impl App {
                                 &self.options.directories,
                             ),
                             spots: Spots::default(),
-                            recall,
+                            recall: Default::default(),
                             hold: None,
                             held_for_command_line: false,
                         }));
@@ -1938,6 +1844,182 @@ fn identities_path(o: &Options) -> Option<PathBuf> {
     o.identity.then(|| dir.join("identities.txt"))
 }
 
+/// The parts of the start-up screen that one frame of it works on.
+struct FormParts<'a> {
+    login: &'a mut Login,
+    recall: &'a mut remember::Recall,
+    browser: &'a mut crate::game::zones::ZoneBrowser,
+    hold: &'a mut Option<remember::Hold>,
+    held_for_command_line: &'a mut bool,
+}
+
+/// One frame's worth of the player, for the start-up screen.
+struct FormInput<'a> {
+    strokes: &'a [Stroke],
+    shift: bool,
+    /// The pointer was clicked this frame.
+    clicked: bool,
+    /// What the click landed on, against the regions the last frame drew.
+    pointed: Option<Spot>,
+    now: std::time::Instant,
+}
+
+/// One frame of the start-up screen, in the order it must happen: the
+/// password store's side, the zone list's keys, the click, the form's keys,
+/// then everything that stands between a Play and the zone. Says what the
+/// player chose, and whether a Play that went ahead was the command line's.
+///
+/// A function of its own so that tests drive the real order, not a copy of it.
+fn form_frame(
+    f: FormParts<'_>,
+    vault: &remember::Vault,
+    input: FormInput<'_>,
+) -> (Option<Choice>, bool) {
+    let FormParts {
+        login,
+        recall,
+        browser,
+        hold,
+        held_for_command_line,
+    } = f;
+    let FormInput {
+        strokes,
+        shift,
+        clicked,
+        pointed,
+        now,
+    } = input;
+    login.set_vault(vault.store().is_some());
+    if let Some(store) = vault.store() {
+        recall.tick(login, &store, now);
+        if let Some(who) = login.take_forget() {
+            remember::forget(&store, who);
+        }
+    }
+    // The list owns Up/Down and the rest of its keys while it has the focus.
+    // Whichever row they walk to fills in the Zone field; a key that only
+    // passes through the list, Tab above all, leaves the field alone. Enter
+    // and Esc belong to the screen, and the form below answers them.
+    if login.focused() == crate::game::login::Field::Zones {
+        browser.form_keys(login, strokes);
+    }
+    match pointed {
+        Some(Spot::Field(field)) => {
+            login.focus_on(field);
+            if field == crate::game::login::Field::Remember {
+                login.toggle_remember();
+            }
+        }
+        // Picking a ship takes the focus with it, so that choosing
+        // the one you already have still shows something: the
+        // heading's name turns yellow and its line lights up.
+        // Without that, clicking Spectator while already
+        // spectating set spectator to spectator and the screen
+        // said nothing at all -- which is indistinguishable from a
+        // click that missed.
+        Some(Spot::Ship(kind)) => {
+            login.ship = kind;
+            login.focus_on(crate::game::login::Field::Ship);
+        }
+        Some(Spot::Spectate) => {
+            login.ship = oss_session::SPECTATOR;
+            login.focus_on(crate::game::login::Field::Ship);
+        }
+        Some(Spot::Zone(row)) => {
+            browser.select(row);
+            login.focus_zones();
+            if let Some(z) = browser.zones.get(row) {
+                login.server.clone_from(&z.address);
+                login.error = None;
+            }
+        }
+        Some(Spot::RefreshZones)
+        | Some(Spot::Play)
+        | Some(Spot::Quit)
+        | Some(Spot::Options)
+        | Some(Spot::Sandbox)
+        | None => {}
+    }
+    let mut choice = match pointed {
+        // The four that are choices rather than changes go through the
+        // same door the keys do, so neither can do something the other
+        // cannot.
+        Some(Spot::Play) => login.play(),
+        Some(Spot::Quit) => Some(Choice::Quit),
+        Some(Spot::Options) => Some(Choice::Options),
+        Some(Spot::Sandbox) => Some(Choice::Sandbox),
+        Some(Spot::RefreshZones) => Some(Choice::RefreshZones),
+        _ => login.input(strokes, shift),
+    };
+    // A waiting Play gives way to the player's next key or click: the
+    // form is theirs from then on. Without this, a character typed while
+    // it waited filled the box, and the Play went off with that one
+    // character as the password. The OS repeating a key still held is
+    // not a next key, or a held Enter would cancel its own Play.
+    if hold.is_some() && remember::Hold::interrupted(clicked, strokes) {
+        *hold = None;
+        *held_for_command_line = false;
+        login.error = None;
+    }
+    // A password filled in for one zone never goes to another: the zone
+    // may have changed in this very frame, after the store's last look.
+    // Play is then made again from the form as it now stands.
+    if matches!(choice, Some(Choice::Connect(_))) && recall.follow(login) {
+        choice = login.play();
+    }
+    // Play with the password box empty while the store may still be
+    // looking up a saved password for this name and zone: wait for it.
+    if matches!(choice, Some(Choice::Connect(_))) && remember::Hold::needed(login, recall, vault) {
+        log::info!("Play waits for the password store to look up a saved password");
+        *hold = Some(remember::Hold::new(now, remember::IfNone::Play));
+        *held_for_command_line = false;
+        login.error = Some("Looking for a saved password...".into());
+        choice = None;
+    }
+    let mut from_command_line = false;
+    if choice.is_none()
+        && let Some(waiting) = *hold
+    {
+        match waiting.verdict(login, recall, vault, now) {
+            remember::Verdict::Wait => {}
+            remember::Verdict::Play => {
+                *hold = None;
+                from_command_line = std::mem::take(held_for_command_line);
+                choice = login.play();
+            }
+            remember::Verdict::Stay => {
+                *hold = None;
+                *held_for_command_line = false;
+                // A missing name or a zone with no port says so, as
+                // Play would; otherwise the password box is waiting.
+                if login.play().is_some() {
+                    log::info!(
+                        "no password saved for this name and zone: waiting for one \
+                         to be typed"
+                    );
+                    login.focus_on(crate::game::login::Field::Password);
+                    login.error = Some("Type the zone's password, then press Enter".into());
+                }
+            }
+        }
+    }
+    (choice, from_command_line)
+}
+
+/// The text a key typed, or none while Ctrl or the logo key (Command on a
+/// Mac) is held.
+///
+/// The window reports the plain letter for a shortcut: Ctrl+V on Linux, and
+/// Ctrl+V or Command+V on a Mac, arrive as "v". A shortcut is not typing, and
+/// a "v" put into the password box would replace or add to the password.
+/// Windows reports AltGr as Ctrl and Alt together, and AltGr does type (the
+/// euro sign, and much else on many layouts), so there Ctrl with Alt still
+/// types.
+fn key_text(text: &str, ctrl: bool, alt: bool, logo: bool) -> &str {
+    let altgr = cfg!(windows) && ctrl && alt;
+    if logo || (ctrl && !altgr) { "" } else { text }
+}
+
 /// `known_servers.txt` beside the settings file, for OpenSec keys.
 fn known_servers_path(o: &Options) -> Option<PathBuf> {
     o.settings_path
@@ -2156,5 +2238,547 @@ scale = 3
         assert_eq!(super::ping_color(Some(101)), color::YELLOW);
         assert_eq!(super::ping_color(Some(250)), color::YELLOW);
         assert_eq!(super::ping_color(Some(251)), color::RED);
+    }
+}
+
+/// The start-up screen with a saved password, driven frame by frame through
+/// [`form_frame`] with keystrokes shaped as the window delivers them.
+#[cfg(test)]
+mod saved_password_on_the_form {
+    use super::*;
+    use crate::game::login::Field;
+    use crate::game::remember::{HOLD_LIMIT, Recall, Vault, settle};
+    use oss_credstore::{MemoryStore, PasswordStore, StoreError, account};
+    use oss_session::directory::ZoneInfo;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const A: &str = "zone-a.example:5000";
+    const B: &str = "zone-b.example:5000";
+    const SAVED: &str = "Invented12";
+    const SAVED_B: &str = "InventedB9";
+
+    /// A store whose answers wait until the test lets them go, so the answer
+    /// can be made to arrive in a chosen frame. Saving and forgetting do not
+    /// wait. A test that never opens it is let go after twenty seconds.
+    #[derive(Default)]
+    struct Gated {
+        inner: MemoryStore,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gated {
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl PasswordStore for Gated {
+        fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+            self.inner.save(who, password)
+        }
+        fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+            let open = self.open.lock().expect("gate");
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
+                .expect("gate");
+            self.inner.load(who)
+        }
+        fn forget(&self, who: &str) -> Result<(), StoreError> {
+            self.inner.forget(who)
+        }
+    }
+
+    fn zone(name: &str, address: &str) -> ZoneInfo {
+        ZoneInfo {
+            name: name.into(),
+            description: String::new(),
+            address: address.into(),
+            players: 0,
+            ping_ms: None,
+        }
+    }
+
+    /// A key typing `c`, as the window delivers it.
+    fn key(c: char) -> Stroke {
+        const LETTERS: [KeyCode; 26] = [
+            KeyCode::KeyA,
+            KeyCode::KeyB,
+            KeyCode::KeyC,
+            KeyCode::KeyD,
+            KeyCode::KeyE,
+            KeyCode::KeyF,
+            KeyCode::KeyG,
+            KeyCode::KeyH,
+            KeyCode::KeyI,
+            KeyCode::KeyJ,
+            KeyCode::KeyK,
+            KeyCode::KeyL,
+            KeyCode::KeyM,
+            KeyCode::KeyN,
+            KeyCode::KeyO,
+            KeyCode::KeyP,
+            KeyCode::KeyQ,
+            KeyCode::KeyR,
+            KeyCode::KeyS,
+            KeyCode::KeyT,
+            KeyCode::KeyU,
+            KeyCode::KeyV,
+            KeyCode::KeyW,
+            KeyCode::KeyX,
+            KeyCode::KeyY,
+            KeyCode::KeyZ,
+        ];
+        const DIGITS: [KeyCode; 10] = [
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        let code = match c.to_ascii_lowercase() {
+            l @ 'a'..='z' => LETTERS[usize::from(l as u8 - b'a')],
+            d @ '0'..='9' => DIGITS[usize::from(d as u8 - b'0')],
+            _ => return Stroke::text(c),
+        };
+        Stroke::press(code).typing(c)
+    }
+
+    fn backspace() -> Stroke {
+        Stroke::press(KeyCode::Backspace).typing('\u{8}')
+    }
+
+    fn enter() -> Stroke {
+        Stroke::press(KeyCode::Enter).typing('\r')
+    }
+
+    fn tab() -> Stroke {
+        Stroke::press(KeyCode::Tab).typing('\t')
+    }
+
+    /// The start-up screen: name and zone A remembered, the cursor on the
+    /// password, zones A and B in the list, a password store.
+    struct Form {
+        login: Login,
+        recall: Recall,
+        browser: crate::game::zones::ZoneBrowser,
+        hold: Option<remember::Hold>,
+        held: bool,
+        vault: Vault,
+        now: Instant,
+    }
+
+    impl Form {
+        fn new(store: Arc<dyn PasswordStore>) -> Self {
+            let mut login = Login::default();
+            login.name = "Pilot".into();
+            login.server = A.into();
+            login.set_vault(true);
+            login.focus_on(Field::Password);
+            let mut browser = crate::game::zones::ZoneBrowser::open(&[]);
+            browser.zones = vec![zone("A", A), zone("B", B)];
+            Self {
+                login,
+                recall: Recall::default(),
+                browser,
+                hold: None,
+                held: false,
+                vault: Vault::Ready(store),
+                now: Instant::now(),
+            }
+        }
+
+        /// A store holding `SAVED` for zone A and `SAVED_B` for zone B.
+        fn with_both() -> (Self, Arc<MemoryStore>) {
+            let mem = Arc::new(MemoryStore::default());
+            mem.save(&account("Pilot", A), SAVED).expect("saved");
+            mem.save(&account("Pilot", B), SAVED_B).expect("saved");
+            (Self::new(mem.clone()), mem)
+        }
+
+        /// One frame, 16 ms of the screen's time.
+        fn frame(&mut self, strokes: &[Stroke]) -> Option<Choice> {
+            self.now += Duration::from_millis(16);
+            let (choice, _) = form_frame(
+                FormParts {
+                    login: &mut self.login,
+                    recall: &mut self.recall,
+                    browser: &mut self.browser,
+                    hold: &mut self.hold,
+                    held_for_command_line: &mut self.held,
+                },
+                &self.vault,
+                FormInput {
+                    strokes,
+                    shift: false,
+                    clicked: false,
+                    pointed: None,
+                    now: self.now,
+                },
+            );
+            choice
+        }
+
+        /// A frame, then a moment for the store's thread, which answers on
+        /// its own time and not the screen's.
+        fn frame_and_wait(&mut self, strokes: &[Stroke]) -> Option<Choice> {
+            let choice = self.frame(strokes);
+            std::thread::sleep(Duration::from_millis(2));
+            choice
+        }
+
+        /// Frames with no keys for `ms` of the screen's time.
+        fn idle(&mut self, ms: u64) {
+            for _ in 0..ms / 16 {
+                assert!(self.frame(&[]).is_none(), "nothing was pressed");
+            }
+        }
+
+        /// Frames with no keys until the store has answered and `done` holds.
+        fn until(&mut self, done: fn(&Login) -> bool) {
+            let start = Instant::now();
+            while (!done(&self.login) || self.recall.looking())
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                self.frame_and_wait(&[]);
+            }
+            assert!(done(&self.login), "waited five seconds");
+        }
+
+        /// Until the store has put zone A's saved password in the box.
+        fn filled(&mut self) {
+            self.until(|l| l.recalled.is_some());
+            assert_eq!(self.login.password, SAVED);
+        }
+
+        /// Types `text`, a key a frame.
+        fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                assert!(self.frame(&[key(c)]).is_none());
+            }
+        }
+
+        /// Backspace held down: the press, then the window repeating it.
+        fn hold_backspace(&mut self, frames: usize) {
+            self.frame(&[backspace()]);
+            for _ in 1..frames {
+                self.frame(&[backspace().repeated(true)]);
+            }
+        }
+
+        /// Walks the zone list down to zone B.
+        fn walk_to_zone_b(&mut self) {
+            self.login.focus_zones();
+            self.frame(&[Stroke::press(KeyCode::ArrowDown)]);
+            assert_eq!(self.login.server, B);
+        }
+
+        /// What a Play from these strokes sends: the zone and the password,
+        /// once anything it waited for has come.
+        fn play(&mut self, strokes: &[Stroke]) -> (String, String) {
+            let mut choice = self.frame(strokes);
+            let start = Instant::now();
+            while choice.is_none() && start.elapsed() < Duration::from_secs(5) {
+                choice = self.frame_and_wait(&[]);
+            }
+            match choice {
+                Some(Choice::Connect(o)) => (o.server.clone(), o.password.clone()),
+                _ => panic!("Play should connect"),
+            }
+        }
+
+        /// The form back after that login, as the app rebuilds it.
+        fn back(&mut self, got_in: bool) {
+            self.login.came_back(got_in);
+            self.recall = Recall::default();
+            self.hold = None;
+        }
+    }
+
+    /// A password typed over the saved one belongs to the player: picking
+    /// another zone does not take it out, and Play sends it.
+    #[test]
+    fn a_typed_password_stays_when_the_zone_changes() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("abc");
+        f.walk_to_zone_b();
+        assert_eq!(f.login.password, "abc");
+        f.idle(1000);
+        assert_eq!(f.login.password, "abc", "and the store does not fill it");
+        assert_eq!(f.play(&[enter()]), (B.into(), "abc".into()));
+    }
+
+    /// Walking to another zone and pressing Enter in one frame, which also
+    /// runs the second look at Play: the typed password goes, never an empty
+    /// one; and an untouched saved one gives way to that zone's own.
+    #[test]
+    fn enter_on_another_zone_in_the_same_frame() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("abc");
+        f.login.focus_zones();
+        let walk_and_play = [Stroke::press(KeyCode::ArrowDown), enter()];
+        assert_eq!(f.play(&walk_and_play), (B.into(), "abc".into()));
+
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.login.focus_zones();
+        assert_eq!(
+            f.play(&walk_and_play),
+            (B.into(), SAVED_B.into()),
+            "zone B's own saved password, not zone A's"
+        );
+    }
+
+    /// The saved password, sent untouched, then the form back -- refused,
+    /// or after playing -- and another zone picked: zone A's password is taken
+    /// out and zone B's looked up.
+    #[test]
+    fn a_saved_password_never_follows_the_form_to_another_zone() {
+        for got_in in [false, true] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back(got_in);
+            assert_eq!(f.login.password, SAVED, "back with what was sent");
+            f.walk_to_zone_b();
+            f.frame(&[]);
+            assert_ne!(f.login.password, SAVED, "got in: {got_in}");
+            f.until(|l| l.recalled.is_some());
+            assert_eq!(f.play(&[enter()]), (B.into(), SAVED_B.into()));
+        }
+    }
+
+    /// A login made before the store had answered, refused: clearing the
+    /// box still brings the saved password. Typed before the store looked;
+    /// and a store that answered only after Play gave up waiting for it.
+    #[test]
+    fn the_saved_password_is_offered_when_the_store_had_not_answered() {
+        let (mut f, _) = Form::with_both();
+        f.type_text("wrong");
+        assert_eq!(f.play(&[enter()]), (A.into(), "wrong".into()));
+        f.back(false);
+        f.hold_backspace(8);
+        f.filled();
+        assert_eq!(f.recall.answer_for(&f.login), Some(true));
+
+        let gated = Arc::new(Gated::default());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.idle(600);
+        assert!(f.recall.looking(), "asked, and no answer yet");
+        assert!(f.frame(&[enter()]).is_none(), "Play waits for the store");
+        f.idle(HOLD_LIMIT.as_millis() as u64 - 100);
+        let (zone, sent) = f.play(&[]);
+        assert_eq!((zone.as_str(), sent.as_str()), (A, ""), "gave up waiting");
+        f.back(false);
+        gated.open();
+        f.filled();
+        assert_eq!(f.recall.answer_for(&f.login), Some(true));
+    }
+
+    /// The saved password sent untouched and refused: the first key
+    /// replaces it, one Backspace empties the box, and it stays empty.
+    #[test]
+    fn a_refused_saved_password_is_not_offered_again() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(false);
+        f.type_text("x");
+        assert_eq!(f.login.password, "x");
+
+        let (mut f, _) = Form::new_with(mem);
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(false);
+        f.frame(&[backspace()]);
+        assert!(f.login.password.is_empty(), "one Backspace empties it");
+        f.idle(2000);
+        assert!(f.login.password.is_empty(), "and it stays empty");
+        assert_eq!(f.recall.answer_for(&f.login), Some(false));
+    }
+
+    /// Keys that do not type leave the saved password as it is: Tab away
+    /// and back, Ctrl+V as the control character it is on Windows, Enter.
+    /// Then typing replaces it.
+    #[test]
+    fn keys_that_do_not_type_leave_the_saved_password() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        let around = f.login.fields().len();
+        for _ in 0..around {
+            f.frame(&[tab()]);
+        }
+        assert_eq!(f.login.focused(), Field::Password, "all the way round");
+        f.frame(&[Stroke::press(KeyCode::KeyV).typing('\u{16}')]);
+        assert_eq!(f.login.password, SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        for _ in 0..around {
+            f.frame(&[tab()]);
+        }
+        f.type_text("abc");
+        assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
+    }
+
+    /// A shortcut's letter never reaches the box: Ctrl+V on Linux
+    /// and Ctrl+V or Command+V on a Mac arrive as "v".
+    #[test]
+    fn a_shortcut_types_nothing() {
+        assert_eq!(key_text("v", true, false, false), "", "Ctrl+V");
+        assert_eq!(key_text("v", false, false, true), "", "Command+V");
+        assert_eq!(key_text("v", false, false, false), "v");
+        assert_eq!(key_text("V", false, false, false), "V", "Shift types");
+        assert_eq!(
+            key_text("@", false, true, false),
+            "@",
+            "Alt types (Option on a Mac)"
+        );
+        let altgr = key_text("\u{20ac}", true, true, false);
+        if cfg!(windows) {
+            assert_eq!(altgr, "\u{20ac}", "AltGr types on Windows");
+        } else {
+            assert_eq!(altgr, "", "Ctrl+Alt is a shortcut elsewhere");
+        }
+    }
+
+    /// The store's answer arriving while Backspace is held, and in the
+    /// pause between clearing the box and typing: what goes is exactly what
+    /// was typed.
+    #[test]
+    fn the_store_answering_mid_edit_changes_nothing_typed() {
+        let gated = Arc::new(Gated::default());
+        gated
+            .inner
+            .save(&account("Pilot", A), SAVED)
+            .expect("saved");
+        let mut f = Form::new(gated.clone());
+        f.idle(600);
+        assert!(f.recall.looking());
+        f.type_text("x");
+        f.frame(&[backspace()]);
+        gated.open();
+        for _ in 0..20 {
+            f.frame_and_wait(&[backspace().repeated(true)]);
+        }
+        assert!(!f.recall.looking(), "answered while Backspace was held");
+        assert!(f.login.password.is_empty());
+        f.type_text("abc");
+        assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
+
+        // A pause after clearing: the saved password comes back, and the next
+        // key replaces it.
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("x");
+        f.frame(&[backspace()]);
+        f.idle(600);
+        assert_eq!(f.login.password, SAVED, "back after a pause");
+        f.type_text("abc");
+        assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
+    }
+
+    /// Typed over the saved password and let in: the new one is kept.
+    /// Typed over and refused: the old one is still kept.
+    #[test]
+    fn what_is_kept_after_typing_over() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.type_text("NewOne7");
+        assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
+        f.back(false);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "refused: nothing saved"
+        );
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        settle(&store, &f.login)
+            .expect("ticked, so saved")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("saved");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some("NewOne7"),
+            "let in: the new one"
+        );
+    }
+
+    /// One stray key, then Backspace, before anything was sent: the saved
+    /// password comes back. And Play on the emptied box waits for it rather
+    /// than sending nothing.
+    #[test]
+    fn a_stray_key_does_not_lose_the_saved_password() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("q");
+        f.frame(&[backspace()]);
+        assert!(f.login.password.is_empty());
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+    }
+
+    /// Unticking Remember deletes the saved password, and the copy the form
+    /// had does not bring it back.
+    #[test]
+    fn unticking_is_final() {
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember);
+        f.frame(&[]);
+        let start = Instant::now();
+        while mem.load(&account("Pilot", A)).expect("read").is_some()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+        f.login.focus_on(Field::Password);
+        f.frame(&[backspace()]);
+        f.idle(2000);
+        assert!(f.login.password.is_empty(), "not filled again");
+    }
+
+    /// A Remember tick carried back with the form is for the zone it was
+    /// made for: it goes when another zone is picked, once, and a tick the
+    /// player then sets for the new zone stays.
+    #[test]
+    fn a_carried_tick_stays_with_its_zone() {
+        let (mut f, mem) = Form::with_both();
+        mem.forget(&account("Pilot", B)).expect("forgot");
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(false);
+        assert!(f.login.remember);
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        assert!(!f.login.remember, "not carried to zone B");
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        f.idle(1000);
+        assert!(f.login.remember, "the player's own tick stays");
+    }
+
+    impl Form {
+        /// A form over a store a test has already filled.
+        fn new_with(mem: Arc<MemoryStore>) -> (Self, Arc<MemoryStore>) {
+            (Self::new(mem.clone()), mem)
+        }
     }
 }

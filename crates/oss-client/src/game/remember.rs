@@ -14,14 +14,18 @@
 //!   ticks Remember if there is one. It never writes over anything typed.
 //!   The box shows only stars, so a player may not see it was filled: the
 //!   first key typed into a password put there this way replaces it rather
-//!   than adding to it, and Backspace clears it.
-//! * **After a login from the form**, the form comes back with what was sent
-//!   still in the box, and the store is not asked again for that name and
-//!   zone ([`Recall::after_attempt`]): a player who clears the box to retype
-//!   a refused password gets an empty box, not the saved one back.
+//!   than adding to it, and Backspace clears it. If the name or zone changes
+//!   while it is still there untouched, it is taken out again.
+//! * **A box emptied again** before any login has been made with the saved
+//!   password offered gets it back once it has stood empty and untouched for
+//!   a moment, from the answer already in hand: the store is not asked again.
+//! * **After a login that did not get in**, made after the saved password was
+//!   offered, the form no longer offers it for that name and zone
+//!   ([`Login::came_back`]): a player who clears the box to try again gets an
+//!   empty box, not the saved password back.
 //! * **When the zone accepts the login** -- not before, so a mistyped password
-//!   is never kept -- [`settle`] saves the password if Remember is ticked, and
-//!   deletes any saved one if it is not.
+//!   is never kept -- [`settle`] saves the password if Remember is ticked. An
+//!   unticked box deletes nothing: only the player unticking it does.
 //! * **Unticking** deletes the saved password at once.
 //!
 //! Log lines name the entry (`pilot@zone:5000`) and never the password.
@@ -32,7 +36,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use oss_credstore::{OsStore, PasswordStore, account};
+use oss_credstore::{OsStore, PasswordStore};
 
 use super::input::Stroke;
 use super::login::Login;
@@ -168,26 +172,30 @@ pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
 }
 
 /// The zone has accepted the login made from `login`: keep the password if
-/// Remember is ticked, and delete any kept one if it is not.
+/// Remember is ticked.
+///
+/// An unticked box deletes nothing. A player who typed before the store had
+/// looked, so that it never filled the box or ticked Remember, would otherwise
+/// lose a saved password by logging in with it; only unticking deletes one.
 pub fn settle(store: &Arc<dyn PasswordStore>, login: &Login) -> Option<Receiver<()>> {
-    if !login.vault_shown() || login.name.trim().is_empty() {
+    if !login.vault_shown() || !login.remember || login.password.is_empty() {
         return None;
     }
-    let who = account(&login.name, &login.server);
-    if login.remember && !login.password.is_empty() {
-        let password = login.password.clone();
-        Some(in_background(store, move |s| {
-            match s.save(&who, &password) {
-                Ok(()) => log::info!("saved the password for {who}"),
-                Err(e) => log::warn!("couldn't save the password for {who}: {e}"),
-            }
-        }))
-    } else {
-        Some(forget(store, who))
-    }
+    let who = login.account()?;
+    let password = login.password.clone();
+    Some(in_background(store, move |s| {
+        match s.save(&who, &password) {
+            Ok(()) => log::info!("saved the password for {who}"),
+            Err(e) => log::warn!("couldn't save the password for {who}: {e}"),
+        }
+    }))
 }
 
 /// Fills in a saved password on the start-up screen.
+///
+/// What the box holds and why lives on the [`Login`], which goes with the form
+/// to the connecting screen and back. This holds only what the store said and
+/// when, for the screen it belongs to.
 #[derive(Default)]
 pub struct Recall {
     /// The account the name and zone add up to now, and since when.
@@ -196,41 +204,31 @@ pub struct Recall {
     asked: Option<String>,
     /// An answer on its way.
     pending: Option<(String, Receiver<Option<String>>)>,
-    /// The account whose saved password is in the box, put there by us rather
-    /// than typed: if the name or zone then changes, it is taken out again.
-    filled_for: Option<String>,
+    /// The store's answer for an account: its saved password, or none.
+    found: Option<(String, Option<String>)>,
+    /// Since when the password box has stood empty with no key going into it.
+    empty_since: Option<Instant>,
+    /// [`Login::edits`] as last seen, to notice a key going into the box.
+    seen_edits: u64,
 }
 
 impl Recall {
-    /// For the form coming back after a login made from it: the name and zone
-    /// it was made with count as asked about already, so emptying the box does
-    /// not bring the saved password back. Another name or zone is asked about
-    /// as usual.
-    pub fn after_attempt(login: &Login) -> Self {
-        Self {
-            asked: account_of(login),
-            ..Self::default()
-        }
-    }
-
     /// One frame's worth: notices a new name or zone, asks once it has stopped
-    /// changing, and fills the box when the answer comes.
+    /// changing, and fills the box when there is a saved password for it.
     pub fn tick(&mut self, login: &mut Login, store: &Arc<dyn PasswordStore>, now: Instant) {
+        // The player has just unticked Remember, which deletes the saved
+        // password: the copy held here must not bring it back.
+        if let Some(gone) = login.forgetting()
+            && self.found.as_ref().is_some_and(|(w, _)| w == gone)
+        {
+            self.found = None;
+        }
         self.follow(login);
-        let who = account_of(login);
 
         if let Some((asked_for, rx)) = &self.pending {
             match rx.try_recv() {
                 Ok(found) => {
-                    if let Some(password) = found
-                        && who.as_ref() == Some(asked_for)
-                        && login.password.is_empty()
-                    {
-                        login.password = password;
-                        login.remember = true;
-                        login.recalled = true;
-                        self.filled_for = Some(asked_for.clone());
-                    }
+                    self.found = Some((asked_for.clone(), found));
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => self.pending = None,
@@ -238,7 +236,15 @@ impl Recall {
             }
         }
 
-        let Some(who) = who else {
+        if !login.password.is_empty() || login.edits != self.seen_edits {
+            self.empty_since = None;
+        }
+        self.seen_edits = login.edits;
+        if login.password.is_empty() && self.empty_since.is_none() {
+            self.empty_since = Some(now);
+        }
+
+        let Some(who) = login.account() else {
             self.watching = None;
             return;
         };
@@ -250,10 +256,31 @@ impl Recall {
             }
         };
         if now.duration_since(since) < SETTLE
-            || self.asked.as_ref() == Some(&who)
-            || self.pending.is_some()
             || !login.password.is_empty()
+            || login.closed.contains(&who)
         {
+            return;
+        }
+        if let Some((answered, saved)) = &self.found
+            && *answered == who
+        {
+            // Filled only once the box has stood empty, with no key going in,
+            // for a moment: a player clearing it to type is not interrupted.
+            let quiet = self
+                .empty_since
+                .is_some_and(|t| now.duration_since(t) >= SETTLE);
+            if let Some(password) = saved
+                && quiet
+            {
+                login.password = password.clone();
+                login.remember = true;
+                login.recalled = Some(who.clone());
+                login.offered = Some(who.clone());
+                login.remember_for = Some(who);
+            }
+            return;
+        }
+        if self.asked.as_ref() == Some(&who) || self.pending.is_some() {
             return;
         }
         self.asked = Some(who.clone());
@@ -272,21 +299,31 @@ impl Recall {
         self.pending = Some((who, rx));
     }
 
-    /// Takes a password we filled in back out of the box when the form no
-    /// longer names the account it was saved for. Says whether it did.
+    /// Takes a saved password back out of the box when the form no longer
+    /// names the account it was saved for, if the player has not typed over
+    /// it; and takes off a Remember tick set for another account. Says whether
+    /// the box was emptied.
     ///
     /// Called every frame, and again at the moment of Play: the zone can change
     /// and Play be pressed in the same frame -- Enter on a zone in the list
     /// picks it and plays at once -- and without the second call the password
     /// saved for the old zone went to the new one, and was then filed under
     /// the new zone's name if it let us in.
+    ///
+    /// What the player typed is never taken out: it is theirs, whichever zone
+    /// they then pick.
     pub fn follow(&mut self, login: &mut Login) -> bool {
-        match &self.filled_for {
-            Some(filled) if account_of(login).as_ref() != Some(filled) => {
+        let who = login.account();
+        if let Some(set_for) = &login.remember_for
+            && who.as_ref() != Some(set_for)
+        {
+            login.remember = false;
+            login.remember_for = None;
+        }
+        match &login.recalled {
+            Some(filled) if who.as_ref() != Some(filled) => {
                 login.password.clear();
-                login.remember = false;
-                login.recalled = false;
-                self.filled_for = None;
+                login.recalled = None;
                 true
             }
             _ => false,
@@ -294,22 +331,36 @@ impl Recall {
     }
 
     /// What the store said about the account the form names now: `Some(true)`
-    /// when its saved password is in the box, `Some(false)` when it has none,
-    /// `None` while it has not been asked yet or is still answering.
+    /// when its saved password is in the box, `Some(false)` when there is none
+    /// to offer, `None` while it has not been asked, is still answering, or a
+    /// saved password it gave is about to go back into an emptied box.
     pub fn answer_for(&self, login: &Login) -> Option<bool> {
-        let who = account_of(login)?;
-        if self.filled_for.as_ref() == Some(&who) {
+        let who = login.account()?;
+        if login.recalled.as_ref() == Some(&who) {
             return Some(true);
+        }
+        if login.closed.contains(&who) {
+            return Some(false);
+        }
+        if let Some((answered, saved)) = &self.found
+            && *answered == who
+        {
+            return if saved.is_some() { None } else { Some(false) };
         }
         let answering = self.pending.as_ref().is_some_and(|(w, _)| *w == who);
         (self.asked.as_ref() == Some(&who) && !answering).then_some(false)
+    }
+
+    /// Whether the store is still looking something up.
+    #[cfg(test)]
+    pub fn looking(&self) -> bool {
+        self.pending.is_some()
     }
 }
 
 /// The account the form's name and zone add up to, when they add up to one.
 fn account_of(login: &Login) -> Option<String> {
-    (!login.name.trim().is_empty() && login.server.contains(':'))
-        .then(|| account(&login.name, &login.server))
+    login.account()
 }
 
 /// How long a Play waits for the store to look up a saved password before it
@@ -402,7 +453,7 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oss_credstore::MemoryStore;
+    use oss_credstore::{MemoryStore, account};
 
     const SECRET: &str = "s3cret-for-tests";
 
@@ -441,9 +492,10 @@ mod tests {
         store.load(who).expect("readable")
     }
 
-    /// Ticked and accepted: saved. Unticked and accepted: deleted. And `settle`
-    /// is only ever called once the zone has accepted, so a refused login --
-    /// a mistyped password -- is never kept.
+    /// Ticked and accepted: saved. Unticked and accepted: nothing happens, and
+    /// a password saved before is still there -- only unticking deletes one.
+    /// And `settle` is only ever called once the zone has accepted, so a
+    /// refused login -- a mistyped password -- is never kept.
     #[test]
     fn the_zone_accepting_is_what_saves_it() {
         let mem = Arc::new(MemoryStore::default());
@@ -453,7 +505,7 @@ mod tests {
         let mut l = form(true);
         l.password = SECRET.into();
         assert!(!l.remember, "unticked to begin with");
-        join(settle(&store, &l));
+        assert!(settle(&store, &l).is_none(), "nothing to do");
         assert_eq!(kept(&mem, &who), None);
 
         l.remember = true;
@@ -461,8 +513,13 @@ mod tests {
         assert_eq!(kept(&mem, &who).as_deref(), Some(SECRET));
 
         l.remember = false;
-        join(settle(&store, &l));
-        assert_eq!(kept(&mem, &who), None);
+        l.password = "typed-before-the-store-looked".into();
+        assert!(settle(&store, &l).is_none(), "nothing to do");
+        assert_eq!(
+            kept(&mem, &who).as_deref(),
+            Some(SECRET),
+            "an unticked box deletes nothing"
+        );
     }
 
     /// Unticking deletes the saved password at once, without waiting to play.
@@ -643,144 +700,5 @@ mod tests {
         let fields = l.fields();
         let at = fields.iter().position(|f| *f == Field::Remember);
         assert_eq!(at, Some(2), "under the password");
-    }
-}
-
-/// A saved password in the box, then the player types: what the login is sent with.
-#[cfg(test)]
-mod typing_over_a_saved_password {
-    use super::*;
-    use crate::game::login::{Choice, Field};
-    use oss_credstore::MemoryStore;
-    use winit::keyboard::KeyCode;
-
-    const SAVED: &str = "Invented12";
-
-    fn store() -> Arc<dyn PasswordStore> {
-        let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", "zone.example:5000"), SAVED)
-            .expect("saved");
-        mem
-    }
-
-    /// The name and zone remembered and the cursor on the password, as the
-    /// start-up screen opens when a name was remembered.
-    fn form() -> Login {
-        let mut l = Login::default();
-        l.name = "Pilot".into();
-        l.server = "zone.example:5000".into();
-        l.set_vault(true);
-        l.focus_on(Field::Password);
-        l
-    }
-
-    /// One frame as the app runs it: the store's side first, then the keys.
-    fn frame(
-        r: &mut Recall,
-        l: &mut Login,
-        s: &Arc<dyn PasswordStore>,
-        typed: &str,
-        keys: &[KeyCode],
-    ) {
-        r.tick(l, s, Instant::now());
-        let mut strokes: Vec<Stroke> = keys.iter().copied().map(Stroke::press).collect();
-        strokes.extend(typed.chars().map(Stroke::text));
-        l.input(&strokes, false);
-        std::thread::sleep(Duration::from_millis(16));
-    }
-
-    /// Frames with no keys for at least `at_least`, then until `done`; five
-    /// seconds at most.
-    fn wait(
-        r: &mut Recall,
-        l: &mut Login,
-        s: &Arc<dyn PasswordStore>,
-        at_least: Duration,
-        done: fn(&Login) -> bool,
-    ) {
-        let start = Instant::now();
-        while (start.elapsed() < at_least || !done(l)) && start.elapsed() < Duration::from_secs(5) {
-            frame(r, l, s, "", &[]);
-        }
-    }
-
-    /// Types `pw` a letter a frame, then Play: the password the login carries.
-    fn type_and_play(
-        r: &mut Recall,
-        l: &mut Login,
-        s: &Arc<dyn PasswordStore>,
-        pw: &str,
-    ) -> String {
-        for c in pw.chars() {
-            frame(r, l, s, &c.to_string(), &[]);
-        }
-        match l.play() {
-            Some(Choice::Connect(o)) => o.password.clone(),
-            _ => panic!("Play should connect"),
-        }
-    }
-
-    /// The box fills before the player types; typing replaces what is there.
-    #[test]
-    fn typing_into_a_filled_box_replaces_it() {
-        let s = store();
-        let (mut r, mut l) = (Recall::default(), form());
-        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
-            !l.password.is_empty()
-        });
-        assert_eq!(l.password, SAVED, "the box was filled before any key");
-        assert!(l.recalled);
-        assert_eq!(type_and_play(&mut r, &mut l, &s, "abc"), "abc");
-    }
-
-    /// The player, seeing only stars, types the saved password anyway: it
-    /// goes once, not twice.
-    #[test]
-    fn typing_the_saved_password_over_itself_sends_it_once() {
-        let s = store();
-        let (mut r, mut l) = (Recall::default(), form());
-        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
-            !l.password.is_empty()
-        });
-        assert_eq!(type_and_play(&mut r, &mut l, &s, SAVED), SAVED);
-    }
-
-    /// The form back after a refusal, as the app rebuilds it: what was sent
-    /// still in the box. The player clears it with a held Backspace; the box
-    /// stays empty well past the store's pause, and what is typed is sent.
-    #[test]
-    fn a_box_cleared_after_a_refusal_stays_empty() {
-        let s = store();
-        let mut l = form();
-        l.password = "Invented12Invented12".into();
-        l.remember = true;
-        let mut r = Recall::after_attempt(&l);
-        wait(&mut r, &mut l, &s, 2 * SETTLE, |_| true);
-        frame(&mut r, &mut l, &s, "", &[KeyCode::Backspace; 40]);
-        assert!(l.password.is_empty(), "cleared");
-        wait(&mut r, &mut l, &s, 2 * SETTLE, |_| true);
-        assert!(l.password.is_empty(), "not filled again");
-        assert_eq!(type_and_play(&mut r, &mut l, &s, "abc"), "abc");
-    }
-
-    /// A filled box left alone plays with the saved password, and one
-    /// Backspace empties it rather than taking off its last letter.
-    #[test]
-    fn a_filled_box_left_alone_or_backspaced() {
-        let s = store();
-        let (mut r, mut l) = (Recall::default(), form());
-        wait(&mut r, &mut l, &s, Duration::ZERO, |l| {
-            !l.password.is_empty()
-        });
-        match l.play() {
-            Some(Choice::Connect(o)) => assert_eq!(o.password, SAVED),
-            _ => panic!("Play should connect"),
-        }
-        frame(&mut r, &mut l, &s, "", &[KeyCode::Backspace]);
-        assert!(
-            l.password.is_empty(),
-            "one Backspace clears a saved password"
-        );
-        assert!(!l.recalled);
     }
 }

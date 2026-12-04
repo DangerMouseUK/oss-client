@@ -110,10 +110,30 @@ pub struct Login {
     /// "Remember password" is ticked. Unticked to begin with: remembering a
     /// password is the player's choice.
     pub remember: bool,
-    /// The box holds a saved password the store put there, not one typed:
-    /// the first key typed into it replaces it, as a Windows password box
-    /// tabbed into does.
-    pub recalled: bool,
+    /// The account whose saved password is in the box, put there by the
+    /// store and not touched since. The first key typed into it replaces it,
+    /// as a Windows password box tabbed into does; and if the name or zone
+    /// changes, it is taken out again, since it belongs to that account only.
+    ///
+    /// Kept here rather than in the screen's `Recall`, so that it comes back
+    /// with the form after a login: a saved password must never go to a zone
+    /// it was not saved for.
+    pub recalled: Option<String>,
+    /// The account the store last put a saved password in the box for. Typing
+    /// over it does not clear this: it is how a refused login knows the saved
+    /// password had been offered for that account.
+    pub offered: Option<String>,
+    /// Accounts whose saved password this form no longer offers: a login was
+    /// made after it had been offered, and did not get in. A box emptied for
+    /// one of these stays empty.
+    pub closed: Vec<String>,
+    /// The account a Remember tick was set for by the store, or carried over
+    /// from the last login. When the name or zone changes away from it the
+    /// tick goes, once; a tick the player sets is the player's.
+    pub remember_for: Option<String>,
+    /// How many keys have gone into the password box, Backspace included, so
+    /// the store can tell a box the player is working in from one left empty.
+    pub edits: u64,
     /// This machine has a password store, so the Remember line is on the form.
     vault: bool,
     /// The account whose saved password the player has just unticked, for the
@@ -144,6 +164,10 @@ impl fmt::Debug for Login {
             .field("error", &self.error)
             .field("remember", &self.remember)
             .field("recalled", &self.recalled)
+            .field("offered", &self.offered)
+            .field("closed", &self.closed)
+            .field("remember_for", &self.remember_for)
+            .field("edits", &self.edits)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
             .field("base", &self.base)
@@ -168,7 +192,11 @@ impl Default for Login {
             focus: 0,
             error: None,
             remember: false,
-            recalled: false,
+            recalled: None,
+            offered: None,
+            closed: Vec::new(),
+            remember_for: None,
+            edits: 0,
             vault: false,
             forget: None,
             base: Box::new(ServerOptions {
@@ -416,9 +444,43 @@ impl Login {
             return;
         }
         self.remember = !self.remember;
+        // The player's own choice from here on, whatever set it before.
+        self.remember_for = None;
         if !self.remember && !self.name.trim().is_empty() {
             self.forget = Some(oss_credstore::account(&self.name, &self.server));
         }
+    }
+
+    /// The account the name and zone add up to, when they add up to one.
+    pub fn account(&self) -> Option<String> {
+        (!self.name.trim().is_empty() && self.server.contains(':'))
+            .then(|| oss_credstore::account(&self.name, &self.server))
+    }
+
+    /// The account the player has just unticked, while the screen has not yet
+    /// taken it: the store's copy of that password must not come back.
+    pub fn forgetting(&self) -> Option<&str> {
+        self.forget.as_deref()
+    }
+
+    /// The form coming back after a login made from it: refused or cancelled
+    /// (`got_in` false), or the player leaving the game (`got_in` true).
+    ///
+    /// A login that did not get in, made after the store had offered the saved
+    /// password for that account, closes the account to the store on this
+    /// form: a player who clears the box to try again gets an empty box, not
+    /// the saved password back. And a Remember tick carried back with the form
+    /// belongs to the account it was made for, not to the next one.
+    pub fn came_back(&mut self, got_in: bool) {
+        let who = self.account();
+        if !got_in
+            && let Some(who) = &who
+            && self.offered.as_ref() == Some(who)
+            && !self.closed.contains(who)
+        {
+            self.closed.push(who.clone());
+        }
+        self.remember_for = if self.remember { who } else { None };
     }
 
     /// Whether the Remember line is on the form, which is whether this machine
@@ -468,10 +530,13 @@ impl Login {
             let editing = self.focused() == Field::Password
                 && (stroke.text.is_some_and(|c| !c.is_control())
                     || stroke.key == Some(KeyCode::Backspace));
-            if editing && std::mem::take(&mut self.recalled) {
-                self.password.clear();
-                if stroke.key == Some(KeyCode::Backspace) {
-                    continue;
+            if editing {
+                self.edits = self.edits.wrapping_add(1);
+                if self.recalled.take().is_some() {
+                    self.password.clear();
+                    if stroke.key == Some(KeyCode::Backspace) {
+                        continue;
+                    }
                 }
             }
             if let Some(c) = stroke.text
