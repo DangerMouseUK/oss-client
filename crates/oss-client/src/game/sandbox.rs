@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    arena_world, own_position, remote_age, remote_state, remote_weapon, weapon_for,
+    arena_world, own_position, remote_age, remote_state, remote_weapon, report_tick,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -2226,16 +2226,19 @@ impl Sandbox {
         }
     }
 
-    /// Reports what your ship did this tick (weapons, death) to the server.
+    /// Reports what your ship did this tick (weapons, a warp or respawn, greens,
+    /// death) to the server.
     fn report(&mut self, events: &[Event]) {
         let Some(net) = self.net.as_mut() else { return };
         let i = self.world.ship_index(self.me_id).unwrap_or(0);
         let me = &self.world.ships[i];
         let now = net.now_ms();
+        // A spectator's own ship is a placeholder: its updates are the camera's
+        // (`send_position_if_due`).
+        if !self.spectating {
+            report_tick(&mut net.session, now, me, events);
+        }
         for e in events {
-            if let Some(w) = weapon_for(e, me) {
-                net.session.send_position(now, &own_position(me, Some(w)));
-            }
             if let Event::GreenTaken { ship, x, y, prize } = e
                 && *ship == self.me_id
             {

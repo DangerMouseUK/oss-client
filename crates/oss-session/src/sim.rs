@@ -5,10 +5,10 @@ use oss_proto::position::weapon_type;
 use oss_proto::{ClientSettings, WeaponInfo};
 use oss_sim::{
     ArenaSettings, Event, MapObject, RemoteState, RemoteWeapon, RemoteWeaponKind, Ship, TileMap,
-    World, cap,
+    World, cap, toggle,
 };
 
-use crate::{OwnPosition, RemotePosition};
+use crate::{OwnPosition, RemotePosition, Session, State};
 
 /// A remote player's reported position, for [`World::set_remote_state`].
 pub fn remote_state(p: &RemotePosition) -> RemoteState {
@@ -136,6 +136,49 @@ pub fn weapon_for(event: &Event, ship: &Ship) -> Option<WeaponInfo> {
     Some(w)
 }
 
+/// Whether your ship flashed in the tick that produced `events`: it warped (portal,
+/// warp, wormhole), respawned, or came out of cloak. `ship` is your ship after that
+/// tick, which still holds the tick's flash (the world clears it when the next tick
+/// starts).
+pub fn flashed(ship: &Ship, events: &[Event]) -> bool {
+    ship.toggles & toggle::FLASH != 0
+        || events.iter().any(|e| {
+            matches!(*e, Event::Warped { ship: id, .. } | Event::Respawned { ship: id }
+                if id == ship.id)
+        })
+}
+
+/// Sends the position packets your ship's tick calls for, straight after the tick:
+/// one per weapon it fired, and, if a flash is waiting (the ship flashed this tick,
+/// see [`flashed`], or the server moved it, see [`Session::flash`]), the flash on
+/// the first of them, or on a packet of its own when it fired nothing. A dead
+/// ship's flash waits for its respawn. Not for a spectator.
+///
+/// The original client does not wait for the next regular update to show a warp
+/// or a respawn: its spawn packet carries the flash bit and goes out well before
+/// the next regular one was due. The packet restarts the regular interval, as a
+/// weapon packet does, and as nullspace does.
+pub fn report_tick(session: &mut Session, now_ms: u64, ship: &Ship, events: &[Event]) {
+    if flashed(ship, events) {
+        session.flash();
+    }
+    // The flash goes out through the session's latch alone, so it rides one
+    // packet even when the tick fired more than one weapon.
+    let position = |weapon| {
+        let mut p = own_position(ship, weapon);
+        p.status &= !toggle::FLASH;
+        p
+    };
+    for e in events {
+        if let Some(w) = weapon_for(e, ship) {
+            session.send_position(now_ms, &position(Some(w)));
+        }
+    }
+    if session.flash_pending() && ship.is_alive() && session.state() == State::Playing {
+        session.send_position(now_ms, &position(None));
+    }
+}
+
 /// A simulation world for the arena: its map and settings, seeded with the server's
 /// green seed. Doors and bricks follow the server; the world doesn't place bricks.
 pub fn arena_world(
@@ -235,6 +278,348 @@ mod tests {
         assert_eq!(remote_age(998, &p, 2_000), 15 + 6);
         // Implausibly old.
         assert_eq!(remote_age(1_000 + 4_001, &p, 0), 6);
+    }
+
+    /// A recording sink the test can read back while the session still holds it.
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A session in an arena as player 7, recording what it sends into the sink.
+    fn playing() -> (crate::Session, Sink) {
+        let mut s = crate::Session::new(crate::SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.players.insert(
+            7,
+            crate::Player {
+                pid: 7,
+                name: "me".into(),
+                squad: String::new(),
+                ship: 0,
+                freq: 0,
+                kill_points: 0,
+                flag_points: 0,
+                wins: 0,
+                losses: 0,
+                flags: 0,
+                position: None,
+            },
+        );
+        s.pid = Some(7);
+        let sink = Sink::default();
+        let rec = crate::replay::Recorder::new(Box::new(sink.clone()), 0, &[]).unwrap();
+        s.record_to(rec, 0);
+        (s, sink)
+    }
+
+    /// The position packets sent so far: (x, status, weapon field).
+    fn sent(sink: &Sink) -> Vec<(i16, u8, u16)> {
+        let bytes = sink.0.lock().unwrap().clone();
+        let player = crate::replay::Player::from_bytes(&bytes).unwrap();
+        player
+            .replay
+            .records
+            .iter()
+            .filter(|r| r.kind == oss_formats::replay::RecordKind::ClientPacket)
+            .filter(|r| r.data.first() == Some(&0x03))
+            .map(|r| {
+                let d = &r.data;
+                (
+                    i16::from_le_bytes([d[12], d[13]]),
+                    d[11],
+                    u16::from_le_bytes([d[20], d[21]]),
+                )
+            })
+            .collect()
+    }
+
+    fn flashes(sink: &Sink) -> usize {
+        sent(sink)
+            .iter()
+            .filter(|p| p.1 & oss_proto::position::status::FLASH != 0)
+            .count()
+    }
+
+    /// A world with your ship (id 7) at rest at (2000, 2000).
+    fn world() -> World {
+        let mut w = World::new(TileMap::empty(), ArenaSettings::default(), 1);
+        w.prize_seed = 0;
+        w.add_ship(7, 0, 0);
+        w.ships[0].pos = oss_sim::Pos::from_pixels(2000, 2000);
+        w.ships[0].vel = oss_sim::Vel::default();
+        w
+    }
+
+    fn input(f: impl FnOnce(&mut oss_sim::ShipInput)) -> [oss_sim::ShipInput; 1] {
+        let mut i = oss_sim::ShipInput::default();
+        f(&mut i);
+        [i]
+    }
+
+    /// Steps the world one tick at `now_ms` and reports it, as the client does.
+    fn tick(
+        w: &mut World,
+        s: &mut crate::Session,
+        now_ms: u64,
+        i: [oss_sim::ShipInput; 1],
+    ) -> Vec<Event> {
+        let ev = w.step(&i);
+        report_tick(s, now_ms, &w.ships[0], &ev);
+        ev
+    }
+
+    /// Checks the packets after a flash at `at_ms`: `before` packets went out
+    /// earlier, exactly one more went out at once carrying the flash, and the
+    /// next regular update, one interval later, does not carry it.
+    fn one_flash_then_routine(
+        w: &mut World,
+        s: &mut crate::Session,
+        sink: &Sink,
+        before: usize,
+        at_ms: u64,
+    ) {
+        let after = sent(sink);
+        assert_eq!(after.len(), before + 1, "exactly one packet at once");
+        assert_eq!(flashes(sink), 1, "and it alone carries the flash");
+        assert_ne!(after[before].1 & oss_proto::position::status::FLASH, 0);
+        // The flash packet restarts the regular interval, as a weapon packet does.
+        let interval = u64::from(s.position_interval());
+        assert!(!s.position_due(at_ms + (interval - 1) * 10));
+        let next = at_ms + interval * 10;
+        assert!(s.position_due(next));
+        w.step(&input(|_| {}));
+        s.send_position(next, &own_position(&w.ships[0], None));
+        let after = sent(sink);
+        assert_eq!(after.len(), before + 2);
+        assert_eq!(
+            after[before + 1].1 & oss_proto::position::status::FLASH,
+            0,
+            "the next regular update has no flash"
+        );
+        assert_eq!(flashes(sink), 1);
+    }
+
+    /// A portal warp puts one packet on the wire at once, at the portal, with the
+    /// flash bit (the simulation clears its own flash at the next tick, before the
+    /// next regular update, so that one alone never carried it).
+    #[test]
+    fn a_warp_is_sent_at_once_with_the_flash() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].items.portals = 1;
+        tick(&mut w, &mut s, 1_000, input(|i| i.portal = true));
+        s.send_position(1_000, &own_position(&w.ships[0], None));
+        assert_eq!(sent(&sink).len(), 1);
+        w.ships[0].pos = oss_sim::Pos::from_pixels(6000, 6000);
+        let ev = tick(&mut w, &mut s, 1_040, input(|i| i.warp = true));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, Event::Warped { ship: 7, .. }))
+        );
+        assert_eq!(sent(&sink).last().unwrap().0, 2000, "sent from the portal");
+        one_flash_then_routine(&mut w, &mut s, &sink, 1, 1_040);
+    }
+
+    /// A respawn is sent at once with the flash, from the spawn point; the dead
+    /// ship's own updates before it carry no flash.
+    #[test]
+    fn a_respawn_is_sent_at_once_with_the_flash() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].state = oss_sim::ShipState::Dead {
+            respawn_tick: w.tick.wrapping_add(3),
+        };
+        s.send_position(1_000, &own_position(&w.ships[0], None));
+        assert_eq!(sent(&sink)[0].0, -1, "a dead ship reports no position");
+        tick(&mut w, &mut s, 1_010, input(|_| {}));
+        tick(&mut w, &mut s, 1_020, input(|_| {}));
+        assert_eq!(sent(&sink).len(), 1, "nothing while still dead");
+        let mut respawned = false;
+        for n in 0..3 {
+            let ev = tick(&mut w, &mut s, 1_030 + n * 10, input(|_| {}));
+            if ev.iter().any(|e| matches!(e, Event::Respawned { ship: 7 })) {
+                respawned = true;
+                assert!(w.ships[0].is_alive());
+                assert_ne!(sent(&sink).last().unwrap().0, -1, "sent alive");
+                one_flash_then_routine(&mut w, &mut s, &sink, 1, 1_030 + n * 10);
+                break;
+            }
+        }
+        assert!(respawned);
+    }
+
+    /// Switching cloak off flashes the ship: one packet at once with the flash.
+    #[test]
+    fn uncloaking_is_sent_at_once_with_the_flash() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].caps |= cap::CLOAK;
+        w.ships[0].toggles |= toggle::CLOAK;
+        s.send_position(1_000, &own_position(&w.ships[0], None));
+        tick(&mut w, &mut s, 1_030, input(|i| i.toggle_cloak = true));
+        assert_eq!(w.ships[0].toggles & toggle::CLOAK, 0);
+        one_flash_then_routine(&mut w, &mut s, &sink, 1, 1_030);
+    }
+
+    /// Firing out of cloak: the weapon packet carries the flash, and no second
+    /// packet is sent for it.
+    #[test]
+    fn firing_out_of_cloak_flashes_on_the_weapon_packet() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].guns = 1;
+        w.ships[0].caps |= cap::CLOAK;
+        w.ships[0].toggles |= toggle::CLOAK;
+        s.send_position(1_000, &own_position(&w.ships[0], None));
+        let ev = tick(&mut w, &mut s, 1_030, input(|i| i.gun = true));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, Event::FiredGun { ship: 7, .. }))
+        );
+        let after = sent(&sink);
+        assert_eq!(after.len(), 2, "the weapon packet only");
+        assert_ne!(after[1].2, 0, "it carries the weapon");
+        assert_ne!(after[1].1 & oss_proto::position::status::FLASH, 0);
+        assert_eq!(flashes(&sink), 1);
+    }
+
+    /// Without a flash, a tick sends nothing of its own and the regular updates
+    /// keep their interval. A flash a caller puts in the status itself is sent as
+    /// given, and does not leave one waiting.
+    #[test]
+    fn no_flash_no_extra_packet() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        s.send_position(1_000, &own_position(&w.ships[0], None));
+        let interval = u64::from(s.position_interval());
+        for n in 1..interval {
+            tick(&mut w, &mut s, 1_000 + n * 10, input(|i| i.forward = true));
+            assert!(!s.position_due(1_000 + n * 10));
+        }
+        assert_eq!(sent(&sink).len(), 1);
+        assert_eq!(flashes(&sink), 0);
+        assert!(s.position_due(1_000 + interval * 10));
+        let mut p = own_position(&w.ships[0], None);
+        p.status |= oss_proto::position::status::FLASH;
+        s.send_position(1_000 + interval * 10, &p);
+        assert_eq!(flashes(&sink), 1);
+        assert!(!s.flash_pending());
+    }
+
+    /// Two weapons in a flash tick: both go out, the flash on the first only.
+    #[test]
+    fn two_weapons_in_a_flash_tick_flash_once() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].guns = 1;
+        w.ships[0].toggles |= toggle::FLASH;
+        let events = [
+            Event::FiredGun {
+                ship: 7,
+                level: 0,
+                multifire: false,
+            },
+            Event::Repelled {
+                ship: 7,
+                pos: w.ships[0].pos,
+            },
+        ];
+        report_tick(&mut s, 1_000, &w.ships[0], &events);
+        let after = sent(&sink);
+        assert_eq!(after.len(), 2, "one packet per weapon, none of its own");
+        assert!(after.iter().all(|p| p.2 != 0));
+        assert_ne!(after[0].1 & oss_proto::position::status::FLASH, 0);
+        assert_eq!(flashes(&sink), 1);
+    }
+
+    /// A move the ship's own toggles do not show still flashes: the wormhole
+    /// reports `Warped` without setting the flash toggle. Another ship's events do
+    /// not count.
+    #[test]
+    fn a_warped_event_alone_flashes() {
+        let w = world();
+        let me = &w.ships[0];
+        assert_eq!(me.toggles & toggle::FLASH, 0);
+        let to = oss_sim::Pos::from_pixels(500, 500);
+        let warped = |ship| Event::Warped {
+            ship,
+            from: me.pos,
+            to,
+        };
+        assert!(flashed(me, &[warped(7)]));
+        assert!(flashed(me, &[Event::Respawned { ship: 7 }]));
+        assert!(!flashed(me, &[warped(8), Event::Respawned { ship: 8 }]));
+        assert!(!flashed(me, &[]));
+    }
+
+    /// A flash in the same server tick as a regular update still goes out at once,
+    /// stamped one tick later so the server takes it as newer.
+    #[test]
+    fn a_flash_in_the_tick_of_a_regular_update_is_stamped_after_it() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].items.portals = 1;
+        tick(&mut w, &mut s, 1_000, input(|i| i.portal = true));
+        s.send_position(1_005, &own_position(&w.ships[0], None));
+        let routine = s.last_position_ticks.unwrap();
+        tick(&mut w, &mut s, 1_005, input(|i| i.warp = true));
+        assert_eq!(sent(&sink).len(), 2);
+        assert_eq!(flashes(&sink), 1);
+        assert_eq!(s.last_position_ticks, Some(routine.wrapping_add(1)));
+    }
+
+    /// A flash while the ship is dead (it warped or uncloaked in the tick it was
+    /// killed, or the server reset it) puts nothing on the wire and stays off the
+    /// dead ship's own updates; the respawn's packet carries it, once.
+    #[test]
+    fn a_dead_ship_holds_its_flash_for_the_respawn() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        w.ships[0].state = oss_sim::ShipState::Dead {
+            respawn_tick: w.tick.wrapping_add(20),
+        };
+        s.flash();
+        tick(&mut w, &mut s, 1_000, input(|_| {}));
+        assert!(sent(&sink).is_empty(), "no packet for a dead ship's flash");
+        let mut p = own_position(&w.ships[0], None);
+        p.status |= oss_proto::position::status::FLASH;
+        s.send_position(1_010, &p);
+        assert_eq!(sent(&sink)[0].0, -1);
+        assert_eq!(flashes(&sink), 0, "a dead ship's update never flashes");
+        assert!(s.flash_pending());
+        let mut n = 2;
+        while !w.ships[0].is_alive() {
+            tick(&mut w, &mut s, 1_000 + n * 10, input(|_| {}));
+            n += 1;
+        }
+        assert_eq!(sent(&sink).len(), 2);
+        assert_eq!(flashes(&sink), 1);
+    }
+
+    /// Outside an arena the flash waits for the first packet that is sent.
+    #[test]
+    fn a_flash_waits_while_not_playing() {
+        let (mut s, sink) = playing();
+        let mut w = world();
+        s.state = State::Connecting;
+        w.ships[0].items.portals = 1;
+        tick(&mut w, &mut s, 1_000, input(|i| i.portal = true));
+        tick(&mut w, &mut s, 1_010, input(|i| i.warp = true));
+        assert!(sent(&sink).is_empty());
+        assert!(s.flash_pending());
+        s.state = State::Playing;
+        s.send_position(1_100, &own_position(&w.ships[0], None));
+        assert_eq!(flashes(&sink), 1);
+        assert!(!s.flash_pending());
     }
 
     #[test]

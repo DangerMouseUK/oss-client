@@ -663,6 +663,9 @@ pub struct Session {
     events: VecDeque<SessionEvent>,
     weapons_received: u32,
     last_position_ticks: Option<u32>,
+    /// Your ship flashed (warp, respawn, uncloak) and no position packet has
+    /// carried the flash bit yet. See [`Session::flash`].
+    flash_pending: bool,
     /// A security check waiting for the map to load (its checksum is part of the
     /// answer).
     pending_security: Option<u32>,
@@ -761,6 +764,7 @@ impl Session {
             events: VecDeque::new(),
             weapons_received: 0,
             last_position_ticks: None,
+            flash_pending: false,
             pending_security: None,
             last_now_ms: now_ms,
             buf: Vec::with_capacity(512),
@@ -1267,6 +1271,7 @@ impl Session {
                 self.players.clear();
                 self.entering_done = false;
                 self.last_position_ticks = None;
+                self.flash_pending = false;
                 self.events
                     .push_back(SessionEvent::EnteredArena { pid: p.pid });
             }
@@ -1519,6 +1524,11 @@ impl Session {
                     p.freq = c.freq;
                     p.position = None;
                 }
+                if Some(c.pid) == self.pid {
+                    // A new ship starts at a spawn point: place it, don't glide
+                    // it. A spectator sends no flash.
+                    self.flash_pending = ship != SPECTATOR;
+                }
                 self.events.push_back(SessionEvent::ShipChanged {
                     pid: c.pid,
                     ship,
@@ -1587,10 +1597,17 @@ impl Session {
                     sound,
                 });
             }
-            S2CPacket::WarpTo(w) => self
-                .events
-                .push_back(SessionEvent::WarpTo { x: w.x, y: w.y }),
-            S2CPacket::ShipReset(_) => self.events.push_back(SessionEvent::ShipReset),
+            // The server moves your ship: other players should see it placed there.
+            // A spectator has no ship to place.
+            S2CPacket::WarpTo(w) => {
+                self.flash_pending |= self.in_a_ship();
+                self.events
+                    .push_back(SessionEvent::WarpTo { x: w.x, y: w.y });
+            }
+            S2CPacket::ShipReset(_) => {
+                self.flash_pending |= self.in_a_ship();
+                self.events.push_back(SessionEvent::ShipReset);
+            }
             S2CPacket::PrizeReceive(p) => self.events.push_back(SessionEvent::PrizeReceived {
                 count: p.count,
                 prize: p.prize,
@@ -1729,8 +1746,17 @@ impl Session {
             && self.state != State::Closed
         {
             self.state = State::Playing;
+            // Entering in a ship: the first update places it (the original client's first
+            // packet in an arena carries the flash). Entering as a spectator drops
+            // any flash left from before.
+            self.flash_pending = self.in_a_ship();
             self.events.push_back(SessionEvent::Playing);
         }
+    }
+
+    /// Whether you are flying a ship (not spectating, and known to the arena).
+    fn in_a_ship(&self) -> bool {
+        self.me().is_some_and(|p| p.ship != SPECTATOR)
     }
 
     /// S2C `0x3B`: the zone sends the player on to another zone. Hang up on this
@@ -2375,7 +2401,35 @@ impl Session {
             .is_none_or(|t| (now.wrapping_sub(t) as i32) >= self.position_interval() as i32)
     }
 
+    /// Marks your ship as having flashed (it warped, respawned or came out of
+    /// cloak): the next position packet of a live ship carries the flash bit, and
+    /// only that one.
+    ///
+    /// The simulation clears its flash at the start of every tick while position
+    /// packets go out every `SendPositionDelay` ticks, so a flash read from the
+    /// ship when a packet was built almost never reached the wire, and other
+    /// players' clients glided the ship to where it had warped instead of placing
+    /// it there. The original client sends its spawn packet promptly with the bit
+    /// set; nullspace keeps the bit until a packet has carried it (`PlayerManager`
+    /// `SendPositionPacket`, MIT). [`sim::report_tick`] calls this for what the
+    /// simulation does and then sends the packet at once. The session calls it
+    /// itself for what the server does to your ship (a warp, a ship reset, a new
+    /// ship, entering an arena in a ship), as nullspace does in its `WarpTo`
+    /// handler and in `Spawn`; the next [`sim::report_tick`] sends it.
+    pub fn flash(&mut self) {
+        self.flash_pending = true;
+    }
+
+    /// Whether a flash is waiting for a position packet to carry it.
+    pub fn flash_pending(&self) -> bool {
+        self.flash_pending
+    }
+
     /// Sends your position (also used to fire weapons: set `pos.weapon`).
+    ///
+    /// A flash from [`Session::flash`] goes on this packet unless the ship is dead,
+    /// in which case it waits for the first packet of a live ship. A flash already
+    /// in `pos.status` is sent as given (except on a dead ship's packet).
     pub fn send_position(&mut self, now_ms: u64, pos: &OwnPosition) {
         let mut time = self.server_ticks(now_ms);
         // The server drops updates that aren't newer than the last one.
@@ -2386,13 +2440,21 @@ impl Session {
         }
         self.last_position_ticks = Some(time);
         let (x, y) = if pos.dead { (-1, -1) } else { (pos.x, pos.y) };
+        let flash_bit = oss_proto::position::status::FLASH;
+        let status = if pos.dead {
+            pos.status & !flash_bit
+        } else if std::mem::take(&mut self.flash_pending) {
+            pos.status | flash_bit
+        } else {
+            pos.status
+        };
         let packet = C2SPosition {
             rotation: (pos.rotation % 40) as i8,
             time,
             x_speed: pos.x_speed,
             y,
             checksum: 0,
-            status: pos.status,
+            status,
             x,
             y_speed: pos.y_speed,
             bounty: pos.bounty,
@@ -3415,6 +3477,52 @@ mod tests {
         }
         .encode(&mut b);
         b
+    }
+
+    fn encoded(p: &impl Packet) -> Vec<u8> {
+        let mut b = Vec::new();
+        p.encode(&mut b);
+        b
+    }
+
+    /// What the server does to your ship leaves a flash for the next update: a
+    /// warp, a ship reset, a new ship (but not spectating, which clears it), and
+    /// entering an arena in a ship. Another player's ship change does not.
+    #[test]
+    fn server_moves_of_your_ship_leave_a_flash() {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.players.insert(7, player(7));
+        s.players.insert(8, player(8));
+        s.pid = Some(7);
+        s.state = State::Playing;
+        assert!(!s.flash_pending());
+        s.handle_packet(0, &encoded(&s2c::WarpTo { x: 512, y: 512 }));
+        assert!(s.flash_pending(), "warp");
+        s.flash_pending = false;
+        s.handle_packet(0, &encoded(&s2c::ShipReset {}));
+        assert!(s.flash_pending(), "ship reset");
+        s.flash_pending = false;
+        let change = |pid, ship| encoded(&s2c::ShipChange { ship, pid, freq: 0 });
+        s.handle_packet(0, &change(8, 2));
+        assert!(!s.flash_pending(), "someone else's ship");
+        s.handle_packet(0, &change(7, 2));
+        assert!(s.flash_pending(), "your new ship");
+        s.handle_packet(0, &change(7, SPECTATOR as i8));
+        assert!(!s.flash_pending(), "spectating clears it");
+        s.handle_packet(0, &encoded(&s2c::WarpTo { x: 512, y: 512 }));
+        s.handle_packet(0, &encoded(&s2c::ShipReset {}));
+        assert!(!s.flash_pending(), "a spectator has no ship to place");
+        // Entering an arena: in a ship, the first update flashes; as a spectator
+        // not, and a flash left over from before is dropped.
+        for (ship, flashes) in [(0, true), (SPECTATOR, false)] {
+            s.flash_pending = !flashes;
+            s.state = State::EnteringArena;
+            s.entering_done = true;
+            s.players.get_mut(&7).unwrap().ship = ship;
+            s.maybe_playing();
+            assert_eq!(s.state, State::Playing);
+            assert_eq!(s.flash_pending(), flashes, "entering as ship {ship}");
+        }
     }
 
     /// The reports carried by the move events now waiting, in order.
