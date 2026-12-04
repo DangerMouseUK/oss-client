@@ -31,7 +31,7 @@ pub const FILE_NAME: &str = "login.ini";
 const MAX_FIELD: usize = 64;
 /// The password box stops where the original client's password ends: it sends
 /// at most 31 characters, one byte each, so a 32nd would never reach a zone.
-const MAX_PASSWORD: usize = 31;
+pub(crate) const MAX_PASSWORD: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -274,7 +274,7 @@ impl Login {
             l.name = v;
         }
         if let Some(v) = field(&l.base.password) {
-            l.password = v;
+            l.password = v.chars().take(MAX_PASSWORD).collect();
         }
         if let Some(v) = l.base.arena.as_deref().and_then(field) {
             l.arena = v;
@@ -512,6 +512,15 @@ impl Login {
         self.remember_for = if self.remember { who } else { None };
     }
 
+    /// The zone let a login made from this form in: the account is open to the
+    /// store's offer again, its saved password -- just saved, if Remember is
+    /// ticked -- now right.
+    pub fn accepted(&mut self) {
+        if let Some(who) = self.account() {
+            self.closed.retain(|c| *c != who);
+        }
+    }
+
     /// Whether the Remember line is on the form, which is whether this machine
     /// has a password store.
     pub fn vault_shown(&self) -> bool {
@@ -688,9 +697,12 @@ impl Login {
                 self.password.as_str()
             };
             if let Err(c) = oss_session::windows_1252::encode(text) {
-                self.error = Some(format!(
-                    "The {what} has a character a zone cannot receive: {c}"
-                ));
+                // The name's character is shown; never one of the password's.
+                self.error = Some(if field == Field::Name {
+                    format!("The {what} has a character a zone cannot receive: {c}")
+                } else {
+                    format!("The {what} has a character a zone cannot receive")
+                });
                 self.focus_on(field);
                 return None;
             }

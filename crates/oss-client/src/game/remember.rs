@@ -275,10 +275,14 @@ impl Recall {
             if let Some(password) = saved
                 && quiet
             {
-                login.password = password.clone();
+                // The box holds at most what a login can send. A saved password
+                // longer than that -- from an older build -- is not what goes
+                // out, so it does not count as the saved one sent untouched.
+                let max = super::login::MAX_PASSWORD;
+                login.password = password.chars().take(max).collect();
                 login.remember = true;
                 login.recalled = Some(who.clone());
-                login.saved_in_box = true;
+                login.saved_in_box = password.chars().count() <= max;
                 login.offered = Some(who.clone());
                 login.remember_for = Some(who);
             }

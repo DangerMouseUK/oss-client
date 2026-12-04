@@ -215,9 +215,12 @@ fn session_config(
     // a character with none is refused, never sent as something else.
     for (text, what) in [(&opts.name, "name"), (&opts.password, "password")] {
         if let Err(c) = oss_session::windows_1252::encode(text) {
-            return Err(format!(
-                "The {what} has a character a zone cannot receive: {c}"
-            ));
+            // The name's character is shown; never one of the password's.
+            return Err(if what == "name" {
+                format!("The {what} has a character a zone cannot receive: {c}")
+            } else {
+                format!("The {what} has a character a zone cannot receive")
+            });
         }
     }
     Ok(SessionConfig {

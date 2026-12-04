@@ -1139,18 +1139,15 @@ impl App {
                 unreachable!()
             };
             // Kept for the way back: leaving the game returns to this form.
-            let conn = *conn;
-            // The zone has let us in, so the password was right: now, and only
-            // now, it is remembered (or a remembered one forgotten). Under the
-            // name and zone on the form -- the zone the player picked -- even
-            // when it redirected the login to another server: that is the
-            // entry the player will pick next time, and a redirect stays on
-            // the same billing network, so the account is the same one.
-            if let Some(login) = &conn.login
-                && let Some(store) = self.vault.store()
-                && password_was_checked(conn.net.session.admitted_with())
-            {
-                crate::game::remember::settle(&store, login);
+            let mut conn = *conn;
+            // The zone has let us in. Under the name and zone on the form -- the
+            // zone the player picked -- even when it redirected the login to
+            // another server: that is the entry the player will pick next
+            // time, and a redirect stays on the same billing network, so the
+            // account is the same one.
+            if let Some(login) = conn.login.as_mut() {
+                let store = self.vault.store();
+                entered(login, store.as_ref(), conn.net.session.admitted_with());
             }
             run.front_end = conn.login;
             let audio = if audio_wanted {
@@ -1977,14 +1974,15 @@ fn form_frame(
         | Some(Spot::Sandbox)
         | None => {}
     }
-    // The click first, then the list's keys: a click acts on the form the
-    // player saw, so unticking Remember in the frame a key walks the list
-    // deletes the password of the zone the tick was shown for.
+    // The click first, and in a frame with a click the list takes no keys: a
+    // click acts on the form the player saw -- a row, Play, the Remember box
+    // -- and a walking key in the same frame (a held Down repeating, say)
+    // would otherwise move the zone from under it.
     // The list owns Up/Down and the rest of its keys while it has the focus.
     // Whichever row they walk to fills in the Zone field; a key that only
     // passes through the list, Tab above all, leaves the field alone. Enter
     // and Esc belong to the screen, and the form below answers them.
-    if login.focused() == crate::game::login::Field::Zones {
+    if pointed.is_none() && login.focused() == crate::game::login::Field::Zones {
         browser.form_keys(login, strokes);
     }
     let mut choice = match pointed {
@@ -2118,6 +2116,21 @@ fn form_frame(
 fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall {
     login.came_back(refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD));
     remember::Recall::default()
+}
+
+/// The zone let the login made from `login` in, with the code `admitted`:
+/// the account is open to the store again, and the password is kept if
+/// Remember is ticked and the zone checked it -- now, and only now.
+fn entered(
+    login: &mut Login,
+    store: Option<&Arc<dyn oss_credstore::PasswordStore>>,
+    admitted: Option<u8>,
+) -> Option<std::sync::mpsc::Receiver<()>> {
+    login.accepted();
+    match store {
+        Some(store) if password_was_checked(admitted) => remember::settle(store, login),
+        _ => None,
+    }
 }
 
 /// Whether the zone checked the password when it let the login in. A zone
@@ -2894,7 +2907,7 @@ mod saved_password_on_the_form {
             f.login
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains('\u{142}')),
+                .is_some_and(|e| e.contains("password") && !e.contains('\u{142}')),
             "{:?}",
             f.login.error
         );
@@ -3248,6 +3261,136 @@ mod saved_password_on_the_form {
         assert!(f.login.password.is_empty());
     }
 
+    /// A click and a key that walks the list, in one frame: the click wins.
+    /// A zone row clicked is the zone played; Play clicked plays the zone the
+    /// player was looking at.
+    #[test]
+    fn a_click_is_not_moved_by_a_walking_key_in_its_frame() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem.clone());
+        f.idle(1000);
+        f.type_text("pwForA");
+        f.login.focus_zones();
+        f.login.server = B.into();
+        let choice = f.click(Spot::Zone(0), &[Stroke::press(KeyCode::ArrowDown), enter()]);
+        match choice {
+            Some(Choice::Connect(o)) => {
+                assert_eq!((o.server.as_str(), o.password.as_str()), (A, "pwForA"))
+            }
+            _ => panic!("Play should connect"),
+        }
+
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.login.focus_zones();
+        let choice = f.click(
+            Spot::Play,
+            &[Stroke::press(KeyCode::ArrowDown).repeated(true)],
+        );
+        match choice {
+            Some(Choice::Connect(o)) => {
+                assert_eq!((o.server.as_str(), o.password.as_str()), (A, SAVED))
+            }
+            _ => panic!("Play should connect"),
+        }
+    }
+
+    /// A held Enter's repeat ahead of a walking key does not swallow the walk:
+    /// only Enter going down plays.
+    #[test]
+    fn a_repeated_enter_does_not_stop_the_list_walking() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem);
+        f.login.focus_zones();
+        f.frame(&[enter().repeated(true), Stroke::press(KeyCode::ArrowDown)]);
+        assert_eq!(f.login.server, B);
+    }
+
+    /// A saved password longer than a login can send fills the box only as far
+    /// as a login sends it, and does not count as the saved one sent
+    /// untouched: refused, it is not deleted. The command line's password is
+    /// cut the same way.
+    #[test]
+    fn a_saved_password_longer_than_a_login_sends() {
+        let long = "x".repeat(40);
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", A), &long).expect("saved");
+        let mut f = Form::new(mem.clone());
+        f.until(|l| !l.password.is_empty());
+        assert_eq!(f.login.password, "x".repeat(31), "as far as a login sends");
+        assert!(!f.login.saved_in_box);
+        assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
+        f.back(WRONG);
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(long.as_str()),
+            "not deleted"
+        );
+
+        let base = ServerOptions {
+            password: "y".repeat(40),
+            ..Login::default().into_base()
+        };
+        let l = Login::load(None, None, Box::new(base));
+        assert_eq!(l.password, "y".repeat(31), "the command line's, cut too");
+    }
+
+    /// Entering the game reopens the account to the store: a password typed
+    /// after a wrong-password refusal, let in and saved, is offered next time.
+    /// A login let in unchecked ("no scores kept") opens it but saves nothing.
+    #[test]
+    fn entering_reopens_the_account_and_saves_only_a_checked_password() {
+        use oss_proto::s2c::login_code;
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.type_text("typo");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typo".into()));
+        f.back(WRONG);
+        f.type_text("Right9");
+        assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        entered(&mut f.login, Some(&store), Some(login_code::NO_SCORES));
+        f.wait_frames(10);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "unchecked: not saved"
+        );
+        entered(&mut f.login, Some(&store), Some(login_code::OK))
+            .expect("checked and ticked: saved")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("saved");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some("Right9")
+        );
+        f.back(None);
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        f.login.focus_zones();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        assert_eq!(f.login.server, A);
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, "Right9", "offered again");
+    }
+
+    /// The form says which field has a character no zone can receive, and
+    /// shows the name's character -- never one of the password's.
+    #[test]
+    fn a_password_character_is_never_shown() {
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = Form::new(mem);
+        f.idle(1000);
+        f.type_text("pw\u{142}");
+        assert!(f.frame(&[enter()]).is_none());
+        let said = f.login.error.clone().unwrap_or_default();
+        assert!(
+            said.contains("password") && !said.contains('\u{142}'),
+            "{said:?}"
+        );
+    }
+
     /// Keys that do not type leave the saved password as it is: Tab away
     /// and back, Ctrl+V as the control character it is on Windows, Enter.
     /// Then typing replaces it.
@@ -3576,7 +3719,10 @@ mod saved_password_on_the_form {
         f.type_text("x");
         f.frame(&[backspace()]);
         gated.open();
-        for _ in 0..20 {
+        // Backspace held until the answer is in: the store's one thread may
+        // be finishing another test's work first.
+        let start = Instant::now();
+        while f.recall.looking() && start.elapsed() < Duration::from_secs(10) {
             f.frame_and_wait(&[backspace().repeated(true)]);
         }
         assert!(!f.recall.looking(), "answered while Backspace was held");

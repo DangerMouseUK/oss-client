@@ -301,7 +301,7 @@ impl ZoneBrowser {
         // choosing the zone it played.
         let upto = strokes
             .iter()
-            .position(|s| matches!(s.key, Some(KeyCode::Enter | KeyCode::NumpadEnter)))
+            .position(|s| matches!(s.first_press(), Some(KeyCode::Enter | KeyCode::NumpadEnter)))
             .unwrap_or(strokes.len());
         let strokes = &strokes[..upto];
         let walked = strokes.iter().any(|s| {
