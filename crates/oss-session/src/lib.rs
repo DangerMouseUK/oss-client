@@ -1258,8 +1258,12 @@ impl Session {
                 return;
             }
         };
-        let bounded =
-            |bytes: &[u8]| -> FixedStr<32> { FixedStr::new(&bytes[..bytes.len().min(31)]) };
+        // A C string, as the originals copy it: it ends at its first NUL, and
+        // nothing after that is sent.
+        let bounded = |bytes: &[u8]| -> FixedStr<32> {
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            FixedStr::new(&bytes[..end.min(31)])
+        };
         let login = Login {
             kind: form.kind,
             flags: u8::from(self.new_user_sent),
@@ -4329,6 +4333,26 @@ mod tests {
         let sent = s.buf.clone();
         let login = c2s::Login::decode(&sent).expect("a login went out");
         assert_eq!(login.redirect_id, 0x0102_0304);
+    }
+
+    /// A name or password is a C string on the wire: it ends at its first
+    /// NUL, and nothing typed after one is sent.
+    #[test]
+    fn a_login_sends_nothing_after_a_nul() {
+        let cfg = SessionConfig {
+            name: "Name\0hidden".into(),
+            password: "pass\0hidden".into(),
+            ..Default::default()
+        };
+        let mut s = Session::new(cfg, 0, 1);
+        s.send_login();
+        let login = c2s::Login::decode(&s.buf.clone()).expect("a login went out");
+        let mut name = [0u8; 32];
+        name[..4].copy_from_slice(b"Name");
+        let mut password = [0u8; 32];
+        password[..4].copy_from_slice(b"pass");
+        assert_eq!(login.name.0, name);
+        assert_eq!(login.password.0, password);
     }
 
     /// Hyperspace, 2026-11-17: the zone said exactly what was wrong in a login
