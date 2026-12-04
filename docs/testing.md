@@ -6,7 +6,7 @@ it the right way to try things, reproduce a bug, or put load on a server you run
 ## `oss-bot` — a client with no window
 
 ```sh
-cargo run --release -p oss-bot -- --server 127.0.0.1:5000 --ship 1 --count 3 --fly --chat "hi"
+cargo run --release -p oss-bot -- --server 127.0.0.1:5000 --password secret --ship 1 --count 3 --fly --chat "hi"
 ```
 
 ```

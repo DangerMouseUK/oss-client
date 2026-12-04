@@ -37,12 +37,12 @@ fn startup_lines(mechanisms: &MechanismRegistry) -> [String; 2] {
 
 /// The `--help` text, with `{security}` for the part read from the mechanisms.
 const USAGE: &str = "\
-Usage: oss-bot --server <host:port> [options]
+Usage: oss-bot --server <host:port> --password <pw> [options]
 
 Options:
   --server <host:port>   Zone to connect to (required)
   --name <name>          Login name (default oss-bot; numbered when --count > 1)
-  --password <pw>        Password (default empty)
+  --password <pw>        Password (required: no login goes with an empty one)
   --arena <name>         Arena to enter (default: any public arena)
   --ship <1-8|spec>      Ship to fly (default spec)
   --count <n>            Run n bots (default 1)
@@ -170,6 +170,12 @@ fn parse_args(
     }
     if o.server.is_empty() {
         return Err("--server is required".into());
+    }
+    // No login goes with an empty password: a zone counts one as a wrong try
+    // towards its lock-out, and the session refuses to send one anyway. One
+    // beginning with NUL is empty to a zone too.
+    if o.password.is_empty() || o.password.starts_with('\0') {
+        return Err("--password is required".into());
     }
     // The client's name box stops at MAX_NAME, and a zone is never sent a
     // longer name. The numbered names are checked too: the number goes on the
@@ -564,9 +570,18 @@ mod tests {
     use oss_session::security::{Era, MechanismInUse};
     use oss_session::test_zone::dummy_mechanism;
 
+    /// `s` with an invented password when it has none: every run needs one.
+    fn with_password(s: &str) -> String {
+        if s.contains("--password") {
+            s.to_string()
+        } else {
+            format!("{s} --password pw-for-tests")
+        }
+    }
+
     fn parse(s: &str) -> Result<Option<Options>, String> {
         match parse_args(
-            s.split_whitespace().map(String::from),
+            with_password(s).split_whitespace().map(String::from),
             &MechanismRegistry::builtin(),
         )? {
             Parsed::Run(o) => Ok(Some(*o)),
@@ -587,7 +602,7 @@ mod tests {
     /// What `s` asks for, by name, or `None` for a command-line error.
     fn asks(s: &str) -> Option<&'static str> {
         match parse_args(
-            s.split_whitespace().map(String::from),
+            with_password(s).split_whitespace().map(String::from),
             &MechanismRegistry::builtin(),
         ) {
             Ok(Parsed::Run(_)) => Some("run"),
@@ -658,7 +673,9 @@ mod tests {
             ))
             .unwrap();
         let o = parse_args(
-            ["--server", "x:1"].into_iter().map(String::from),
+            ["--server", "x:1", "--password", "pw-for-tests"]
+                .into_iter()
+                .map(String::from),
             &mechanisms,
         )
         .unwrap()
@@ -678,9 +695,16 @@ mod tests {
         // By name, the old default among them.
         for word in ["vie", "middle@example.org", "none", "OPENSEC"] {
             let o = parse_args(
-                ["--server", "x:1", "--security", word]
-                    .into_iter()
-                    .map(String::from),
+                [
+                    "--server",
+                    "x:1",
+                    "--password",
+                    "pw-for-tests",
+                    "--security",
+                    word,
+                ]
+                .into_iter()
+                .map(String::from),
                 &mechanisms,
             )
             .unwrap()
@@ -770,6 +794,28 @@ mod tests {
         assert!(parse("--ship 2").is_err());
         assert!(parse("--server x:1 --ship 9").is_err());
         assert!(parse("--help").unwrap().is_none());
+    }
+
+    /// No password, or an empty one, is a command-line error: the bot exits
+    /// at once and sends nothing.
+    #[test]
+    fn a_password_is_required() {
+        for line in ["--server x:1", "--server x:1 --name Bot"] {
+            let bare = parse_args(
+                line.split_whitespace().map(String::from),
+                &MechanismRegistry::builtin(),
+            );
+            assert_eq!(bare.err().as_deref(), Some("--password is required"));
+        }
+        let empty = parse_args(
+            ["--server", "x:1", "--password", ""]
+                .into_iter()
+                .map(String::from),
+            &MechanismRegistry::builtin(),
+        );
+        assert_eq!(empty.err().as_deref(), Some("--password is required"));
+        assert!(parse("--server x:1 --password pw").unwrap().is_some());
+        assert!(USAGE.contains("--password <pw>        Password (required"));
     }
 
     #[test]

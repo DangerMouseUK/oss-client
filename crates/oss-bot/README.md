@@ -44,7 +44,7 @@ takes every option below, and the list it prints is the one to trust. The main o
 A swarm of three ships flying around a local zone:
 
 ```sh
-oss-bot --server 127.0.0.1:5000 --ship 1 --count 3 --fly --new-user
+oss-bot --server 127.0.0.1:5000 --password secret --ship 1 --count 3 --fly --new-user
 ```
 
 ## Building it from source
