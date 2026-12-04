@@ -466,6 +466,10 @@ impl Online {
                 // The zone has sent the player on, and the session has hung up
                 // on it: whatever else it reported goes with it. Followed once
                 // this loop is done, since following it replaces the session.
+                SessionEvent::Redirected { .. } if self.new_account.is_some() => {
+                    self.redirected_while_asking();
+                }
+                SessionEvent::LoginNotSent { message } => self.not_sent(message),
                 SessionEvent::Redirected {
                     server,
                     arena,
@@ -684,7 +688,26 @@ impl Online {
     /// connection has failed -- following it would send the refused password
     /// to another server, a wrong try there too.
     fn may_follow_redirect(&self) -> bool {
-        self.reach.is_some() && self.refused.is_none() && self.error.is_none()
+        self.reach.is_some()
+            && self.refused.is_none()
+            && self.error.is_none()
+            && self.new_account.is_none()
+    }
+
+    /// A redirect while the player is being asked whether to create the name:
+    /// taken as a cancel. The question goes and the connection closes, so no
+    /// login goes anywhere the player did not choose.
+    fn redirected_while_asking(&mut self) {
+        log::info!("redirected while asking to create the name: cancelled");
+        self.new_account = None;
+        self.error =
+            Some("No account was created: the zone sent the connection on to another zone.".into());
+        self.session.disconnect();
+    }
+
+    /// The session did not send the login, and says why.
+    fn not_sent(&mut self, message: &str) {
+        self.error = Some(message.to_string());
     }
 
     /// Connects to the zone a redirect named, as the player who reached this one,
@@ -936,6 +959,32 @@ mod tests {
                 continuum: None,
             }
         }
+    }
+
+    /// A redirect while the player is being asked whether to create the name
+    /// is a cancel: the question goes, the connection closes and says so, and
+    /// no login goes anywhere the player did not choose.
+    #[test]
+    fn a_redirect_while_asking_to_create_the_name_is_a_cancel() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        net.new_account = Some(("Ace".into(), None));
+        assert!(!net.may_follow_redirect(), "not followed");
+        net.redirected_while_asking();
+        assert!(net.new_account.is_none(), "the question goes");
+        assert!(net.error.is_some(), "and the form says why");
+    }
+
+    /// A login the session would not send says why, and goes no further.
+    #[test]
+    fn a_login_not_sent_is_said() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        net.not_sent("The password has a character a zone cannot receive");
+        assert_eq!(
+            net.error.as_deref(),
+            Some("The password has a character a zone cannot receive")
+        );
     }
 
     /// A login the zone refused is never carried on to another server by a

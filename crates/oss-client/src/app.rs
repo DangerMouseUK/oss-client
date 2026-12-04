@@ -1147,7 +1147,13 @@ impl App {
             // account is the same one.
             if let Some(login) = conn.login.as_mut() {
                 let store = self.vault.store();
-                entered(login, store.as_ref(), conn.net.session.admitted_with());
+                let shown = conn.net.session.me().map(|p| p.name.clone());
+                entered(
+                    login,
+                    store.as_ref(),
+                    conn.net.session.admitted_with(),
+                    shown.as_deref(),
+                );
             }
             run.front_end = conn.login;
             let audio = if audio_wanted {
@@ -2118,27 +2124,36 @@ fn back_on_the_form(login: &mut Login, refused: Option<u8>) -> remember::Recall 
     remember::Recall::default()
 }
 
-/// The zone let the login made from `login` in, with the code `admitted`:
-/// the account is open to the store again, and the password is kept if
-/// Remember is ticked and the zone checked it -- now, and only now.
+/// The zone let the login made from `login` in, with the code `admitted`,
+/// and shows the player under the name `shown`: the account is open to the
+/// store again, and the password is kept if Remember is ticked and the zone
+/// checked it -- now, and only now.
 fn entered(
     login: &mut Login,
     store: Option<&Arc<dyn oss_credstore::PasswordStore>>,
     admitted: Option<u8>,
+    shown: Option<&str>,
 ) -> Option<std::sync::mpsc::Receiver<()>> {
     login.accepted();
     match store {
-        Some(store) if password_was_checked(admitted) => remember::settle(store, login),
+        Some(store) if password_was_checked(admitted, shown) => remember::settle(store, login),
         _ => None,
     }
 }
 
-/// Whether the zone checked the password when it let the login in. A zone
-/// whose billing server is down lets players in with "no scores kept" (0x0D)
-/// without checking anything, so a mistyped password would get in -- and must
-/// not be saved over a good one.
-fn password_was_checked(admitted: Option<u8>) -> bool {
+/// Whether the zone checked the password when it let the login in, from the
+/// code it let it in with and the name it shows the player under.
+///
+/// Two admits check nothing, so a mistyped password gets in by them -- and
+/// must not be saved over a good one:
+/// - "no scores kept" (0x0D), a zone whose billing server is down;
+/// - ASSS with its billing server down, the name not in its password cache:
+///   it admits with 0x00, unauthenticated, and puts `^` in front of the name
+///   (`billing_ssc.c`, `pwcache_done`, `NOT_FOUND`). A name typed on the form
+///   cannot begin with `^`, so one shown that way is the zone's doing.
+fn password_was_checked(admitted: Option<u8>, shown: Option<&str>) -> bool {
     admitted != Some(oss_proto::s2c::login_code::NO_SCORES)
+        && !shown.is_some_and(|name| name.starts_with('^'))
 }
 
 /// Keeps `modifiers` as the window reports them.
@@ -2921,14 +2936,24 @@ mod saved_password_on_the_form {
         assert_eq!(f.login.focused(), Field::Name);
     }
 
-    /// Let in with "no scores kept" -- billing down, nothing checked -- the
-    /// password is not saved; let in with anything else, it is.
+    /// Let in unchecked, the password is not saved: with "no scores kept"
+    /// (0x0D), or -- ASSS with its billing server down, the name not in its
+    /// cache -- with 0x00 and the name shown back with a `^` in front. Let in
+    /// with anything else, it is.
     #[test]
     fn a_login_let_in_unchecked_is_not_saved() {
         use oss_proto::s2c::login_code;
-        assert!(!password_was_checked(Some(login_code::NO_SCORES)));
-        assert!(password_was_checked(Some(login_code::OK)));
-        assert!(password_was_checked(Some(login_code::SPEC_ONLY)));
+        assert!(!password_was_checked(
+            Some(login_code::NO_SCORES),
+            Some("Pilot")
+        ));
+        assert!(!password_was_checked(Some(login_code::OK), Some("^Pilot")));
+        assert!(password_was_checked(Some(login_code::OK), Some("Pilot")));
+        assert!(password_was_checked(Some(login_code::OK), None));
+        assert!(password_was_checked(
+            Some(login_code::SPEC_ONLY),
+            Some("Pilot")
+        ));
     }
 
     /// A login made with the saved password that timed out, was cancelled,
@@ -3350,17 +3375,33 @@ mod saved_password_on_the_form {
         f.type_text("Right9");
         assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
         let store: Arc<dyn PasswordStore> = mem.clone();
-        entered(&mut f.login, Some(&store), Some(login_code::NO_SCORES));
+        entered(
+            &mut f.login,
+            Some(&store),
+            Some(login_code::NO_SCORES),
+            Some("Pilot"),
+        );
+        entered(
+            &mut f.login,
+            Some(&store),
+            Some(login_code::OK),
+            Some("^Pilot"),
+        );
         f.wait_frames(10);
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(SAVED),
             "unchecked: not saved"
         );
-        entered(&mut f.login, Some(&store), Some(login_code::OK))
-            .expect("checked and ticked: saved")
-            .recv_timeout(Duration::from_secs(5))
-            .expect("saved");
+        entered(
+            &mut f.login,
+            Some(&store),
+            Some(login_code::OK),
+            Some("Pilot"),
+        )
+        .expect("checked and ticked: saved")
+        .recv_timeout(Duration::from_secs(5))
+        .expect("saved");
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some("Right9")

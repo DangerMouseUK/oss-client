@@ -173,14 +173,6 @@ pub mod windows_1252 {
     pub fn encode(text: &str) -> Result<Vec<u8>, char> {
         text.chars().map(|c| byte(c).ok_or(c)).collect()
     }
-
-    /// `text` in Windows-1252, with `?` for a character it has no byte for.
-    pub fn encode_lossy(text: &str) -> Vec<u8> {
-        encode(text).unwrap_or_else(|c| {
-            log::error!("a character with no Windows-1252 byte ({c:?}) goes as '?'");
-            text.chars().map(|c| byte(c).unwrap_or(b'?')).collect()
-        })
-    }
 }
 
 /// Who to log in as and where to go.
@@ -391,6 +383,13 @@ pub struct OwnPosition {
 pub enum SessionEvent {
     /// The transport handshake finished; logging in.
     Connected,
+    /// The login was not sent: the name or the password has a character no
+    /// zone can receive (one with no Windows-1252 byte), and sending anything
+    /// else in its place would be a login the player did not make. The
+    /// connection is closed. `message` says which, and never the character.
+    LoginNotSent {
+        message: &'static str,
+    },
     /// The zone does not know this name and offers to create it
     /// ([`login_code::NEW_USER`]). The connection is still open: answer with
     /// [`Session::create_account`], or [`Session::disconnect`] to decline.
@@ -1214,11 +1213,34 @@ impl Session {
         // The name and password as the original client sends them: one
         // Windows-1252 byte a character (see [`windows_1252`]), copied into the
         // 32-byte field bounded by it -- at most 31 bytes, then NUL, so a zone
-        // reading the field as a C string reads what was sent. A character with
-        // no Windows-1252 byte never gets here from the client, which refuses it
-        // first; one that does goes as `?`, and says so in the log.
-        let name = windows_1252::encode_lossy(&self.cfg.name);
-        let password = windows_1252::encode_lossy(&self.cfg.password);
+        // reading the field as a C string reads what was sent.
+        //
+        // A character with no Windows-1252 byte is not sent as anything else:
+        // no login goes, the caller is told which field, and the connection is
+        // closed. The log names the field and never the character -- one of
+        // the password's would otherwise sit in a log file.
+        let (name, password) = match (
+            windows_1252::encode(&self.cfg.name),
+            windows_1252::encode(&self.cfg.password),
+        ) {
+            (Ok(name), Ok(password)) => (name, password),
+            (name, _) => {
+                let field = if name.is_err() { "name" } else { "password" };
+                log::warn!(
+                    "login not sent: the {field} has a character with no Windows-1252 byte, \
+                     which no zone can receive"
+                );
+                self.events.push_back(SessionEvent::LoginNotSent {
+                    message: if name.is_err() {
+                        "The name has a character a zone cannot receive"
+                    } else {
+                        "The password has a character a zone cannot receive"
+                    },
+                });
+                self.conn.disconnect();
+                return;
+            }
+        };
         let bounded =
             |bytes: &[u8]| -> FixedStr<32> { FixedStr::new(&bytes[..bytes.len().min(31)]) };
         let login = Login {
@@ -4046,6 +4068,45 @@ mod tests {
         assert_eq!(encode("a\u{142}b"), Err('\u{142}'), "Polish l is not in it");
         assert_eq!(encode("\u{430}"), Err('\u{430}'), "nor Cyrillic");
         assert_eq!(encode("\u{81}"), Err('\u{81}'), "nor a C1 control");
+    }
+
+    /// A name or password with a character no zone can receive is not sent:
+    /// no login goes out, the caller is told, the connection is closed, and no
+    /// log line holds the character -- nor any of the password.
+    #[test]
+    fn an_unsendable_login_is_not_sent_and_its_characters_never_logged() {
+        for (name, password, field) in [
+            ("Pilot", "secret\u{142}pw", "password"),
+            ("\u{418}\u{432}\u{430}\u{43d}", "secret", "name"),
+        ] {
+            let cfg = SessionConfig {
+                name: name.into(),
+                password: password.into(),
+                ..Default::default()
+            };
+            let mut s = Session::new(cfg, 0, 1);
+            let ((), lines) = logged(|| s.send_login());
+            assert!(
+                c2s::Login::decode(&s.buf.clone()).is_err(),
+                "no login went out"
+            );
+            let told = s.events.iter().find_map(|e| match e {
+                SessionEvent::LoginNotSent { message } => Some(*message),
+                _ => None,
+            });
+            assert!(told.is_some_and(|m| m.contains(field)), "{told:?}");
+            for (_, line) in &lines {
+                assert!(
+                    !line.contains('\u{142}') && !line.contains('\u{418}'),
+                    "a character logged: {line}"
+                );
+                assert!(!line.contains("secret"), "the password logged: {line}");
+            }
+            assert!(
+                lines.iter().any(|(_, l)| l.contains(field)),
+                "the log names the field: {lines:?}"
+            );
+        }
     }
 
     /// The code the zone let the login in with is kept: "no scores" (billing
